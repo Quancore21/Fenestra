@@ -63,9 +63,13 @@ int MissingLibraryFunction(void);
 int main(void) { return MissingLibraryFunction(); }
 EOF
 
+cat > "$OUT/ismissing.c" <<'EOF'
+int MissingLibraryFunction(void) { return 7; }
+EOF
+
 xcrun clang -arch arm64 -dynamiclib \
   -install_name "@rpath/IsMissing.dylib" \
-  -o "$OUT/IsMissing.dylib" "$OUT/unityplayer.c"
+  -o "$OUT/IsMissing.dylib" "$OUT/ismissing.c"
 
 xcrun clang -arch arm64 -Wl,-headerpad_max_install_names \
   -o "$BLK/Contents/MacOS/Test" "$OUT/blocked_main.c" "$OUT/IsMissing.dylib"
