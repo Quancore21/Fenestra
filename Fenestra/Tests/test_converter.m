@@ -208,6 +208,44 @@ static void testBlockedApp(NSString *source, NSString *payload) {
     testNoEscapingDependencies(dest);
 }
 
+// Regression test for the "/var vs /private/var" class of path bugs: the
+// canonical path of a location must not depend on HOW it was spelled (through
+// a symlink or directly), and must never contain a symlink component or "..".
+// This is what kept appRoot ("/private/var/.../BALDI.app") and the resolved
+// dependency ("/var/.../BALDI.app/...") from ever matching on the device.
+static void testCanonicalPath(void) {
+    fprintf(stderr, "-- canonical path equivalence\n");
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *base = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"fncanon-%@", NSUUID.UUID.UUIDString]];
+    NSString *real = [base stringByAppendingPathComponent:@"real/src.app"];
+    if (![fm createDirectoryAtPath:
+            [real stringByAppendingPathComponent:@"Contents/MacOS"]
+          withIntermediateDirectories:YES attributes:nil error:nil]) {
+        check(NO, "canonical test: cannot create fixture");
+        return;
+    }
+    [@"x" writeToFile:[real stringByAppendingPathComponent:@"Contents/MacOS/exe"]
+           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [fm createSymbolicLinkAtPath:[base stringByAppendingPathComponent:@"link"]
+               withDestinationPath:@"real"
+                             error:nil];
+
+    NSString *direct = [FNMacAppConverter canonicalPath:real];
+    NSString *viaLink = [FNMacAppConverter canonicalPath:
+        [base stringByAppendingPathComponent:@"link/src.app"]];
+    check(direct.length > 0, "canonicalPath returns a path");
+    check([direct isEqualToString:viaLink],
+          "canonicalPath is identical for the real and the symlinked spelling");
+    check([direct rangeOfString:@"/link/"].location == NSNotFound,
+          "canonicalPath resolves symlink components");
+    check([direct rangeOfString:@".."].location == NSNotFound,
+          "canonicalPath contains no '..' components");
+
+    [fm removeItemAtPath:base error:nil];
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 4) {
@@ -218,6 +256,7 @@ int main(int argc, const char *argv[]) {
         NSString *blocked = [NSString stringWithUTF8String:argv[2]];
         NSString *payload = [NSString stringWithUTF8String:argv[3]];
 
+        testCanonicalPath();
         testGoodApp(good, payload);
         testBlockedApp(blocked, payload);
 

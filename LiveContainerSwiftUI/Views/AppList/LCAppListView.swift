@@ -712,6 +712,14 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             return
         }
         
+        // Fenestra: re-run the dyld-simulating preflight at the FINAL installed
+        // location.  The report written inside the temporary import directory
+        // can be a false "Passed" (the files it resolved to were still there);
+        // this overwrites the report with the verdict for the real location.
+        if fm.fileExists(atPath: outputFolder.appendingPathComponent("FNCompatibilityReport.json").path) {
+            FNMacAppConverter.repreflightInstalledBundle(atPath: outputFolder.path)
+        }
+        
         // patch and sign it
         var signError : String? = nil
         var signSuccess = false

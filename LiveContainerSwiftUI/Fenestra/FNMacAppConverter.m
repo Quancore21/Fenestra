@@ -194,6 +194,21 @@ static BOOL FNPathEscapesBundle(NSString *dyldPath) {
     return NO;
 }
 
+// One canonical form for every absolute path that participates in a prefix
+// comparison.  ORDER MATTERS: stringByStandardizingPath strips a "/private"
+// prefix from "/private/var/..." (back to "/var/..."), while
+// stringByResolvingSymlinksInPath expands "/var/..." to "/private/var/...".
+// Mixing the two split every in-app path into two irreconcilable forms:
+// appRoot came out "/private/var/.../BALDI.app" while the resolved dependency
+// came out "/var/.../BALDI.app/..." - hasPrefix: failed, nothing could be made
+// bundle-relative, and the fallback wrote the raw absolute temporary-import
+// path into the load command (dead the moment the import directory is
+// removed).  Standardizing first and resolving last pins everything to the
+// same form.  The real work lives in +canonicalPath: so tests can call it.
+static NSString *FNCanonicalPath(NSString *path) {
+    return [FNMacAppConverter canonicalPath:path];
+}
+
 // "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 //   -> "/System/Library/Frameworks/Foundation.framework/Foundation"
 static NSString *FNFlatFrameworkPath(NSString *path) {
@@ -406,7 +421,7 @@ static BOOL FNPlanDependency(const char *dep,
         if (FNResolveDyldPath(dep, fileDirOld.fileSystemRepresentation,
                               execDir.fileSystemRepresentation,
                               rpaths, rpathCount, resolved, sizeof(resolved))) {
-            abs = [[NSString stringWithUTF8String:resolved] stringByStandardizingPath];
+            abs = FNCanonicalPath([NSString stringWithUTF8String:resolved]);
         }
         if (!abs || ![abs hasPrefix:appRoot]) {
             NSString *fallback = FNInAppFrameworkFallback(appRoot, depStr);
@@ -422,23 +437,44 @@ static BOOL FNPlanDependency(const char *dep,
             return YES;
         }
     } else {
-        // Absolute path: usually the build machine's path or the src bundle.
-        NSRange marker = [depStr rangeOfString:@"/Contents/"];
-        if (srcRoot.length && [depStr hasPrefix:srcRoot]) {
+        // Absolute path: usually the build machine's path, the src bundle, or
+        // a leftover from an earlier conversion of this very app (its load
+        // commands then name the temporary import directory of THAT run -
+        // "/var/.../tmp/FenestraImport-<old-UUID>/Payload/<App>.app/...").
+        NSString *depCanon = FNCanonicalPath(depStr);
+        NSRange selfRange = [depCanon rangeOfString:
+            [NSString stringWithFormat:@"/%@/", srcRoot.lastPathComponent]];
+        if (srcRoot.length && [depCanon hasPrefix:srcRoot]) {
             abs = [[appRoot stringByAppendingPathComponent:
-                [depStr substringFromIndex:srcRoot.length]] stringByStandardizingPath];
-        } else if (marker.location != NSNotFound) {
+                [depCanon substringFromIndex:srcRoot.length]] stringByStandardizingPath];
+        } else if (selfRange.location != NSNotFound) {
+            // Stale absolute reference into an earlier import of the same
+            // app: strip everything up to and including "<AppName>.app/" and
+            // re-root the tail inside the bundle we are converting now.
+            NSUInteger tailStart = NSMaxRange(selfRange);
+            if (tailStart < depCanon.length) {
+                abs = [[appRoot stringByAppendingString:@"/"]
+                    stringByAppendingString:[depCanon substringFromIndex:tailStart]];
+            }
+        } else if ([depCanon rangeOfString:@"/Contents/"].location != NSNotFound) {
             abs = [[appRoot stringByAppendingPathComponent:
-                [depStr substringFromIndex:marker.location + 1]] stringByStandardizingPath];   // "Contents/..."
+                [depCanon substringFromIndex:
+                    [depCanon rangeOfString:@"/Contents/"].location + 1]] stringByStandardizingPath];
         } else {
             abs = nil;   // outside the app entirely
         }
+        if (abs) abs = FNCanonicalPath(abs);
     }
 
     if (!abs) {
-        // Dependency outside the app: keep what the device has, otherwise
-        // follow the weak/blocking policy.
-        if (FNDevicePathExists(depStr, devCache)) return YES;
+        // Dependency outside the app.  A raw absolute path is never written
+        // back: at conversion time the temporary import directory still
+        // exists (so "it exists on the device" was true then and false at
+        // every later launch), and after installation it is dead.  Only real
+        // system locations may be kept as-is; anything else follows the
+        // weak/blocking policy and is reported honestly.
+        BOOL isSystemPath = [depStr hasPrefix:@"/System/Library/"] || [depStr hasPrefix:@"/usr/lib/"];
+        if (isSystemPath && FNDevicePathExists(depStr, devCache)) return YES;
         if (depOriginallyWeak) {
             *weakRef = YES;
             char base[FN_MAX_NAME];
@@ -452,7 +488,7 @@ static BOOL FNPlanDependency(const char *dep,
         return YES;
     }
 
-    NSString *mapped = FNMapOldLayoutToNew(appRoot, abs);
+    NSString *mapped = FNCanonicalPath(FNMapOldLayoutToNew(appRoot, abs));
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:mapped]) {
         NSString *versionless = FNVersionlessPath(mapped);
@@ -475,6 +511,10 @@ static BOOL FNPlanDependency(const char *dep,
     // replaced by the canonical bundle-relative form.
     if (rel && FNPathEscapesBundle(rel)) {
         rel = FNAppRelativeDyldPath(appRoot, mapped);
+        // Still escaping (should be impossible with canonical prefixes):
+        // leave rel empty so the weak/blocking policy decides - an absolute
+        // or ".."-carrying load command is never written.
+        if (FNPathEscapesBundle(rel)) rel = nil;
     }
     NSLog(@"[Fenestra] %@: dep %@ -> abs=%@ mapped=%@ rel=%@%@",
           fileRel, depStr, abs, mapped, rel, depOriginallyWeak ? @" (weak)" : @"");
@@ -508,11 +548,10 @@ static BOOL FNPlanDependency(const char *dep,
         return YES;
     }
 
-    // Resolved outside the app: keep if the device has it, else follow policy.
-    if (FNDevicePathExists(mapped, devCache)) {
-        *target = mapped;
-        return YES;
-    }
+    // Resolved outside the app: an absolute load command may never be
+    // written, not even "while the file happens to exist" - the file lives
+    // in the temporary import directory at conversion time and is gone (or
+    // moved) after installation.  Follow the weak/blocking policy instead.
     if (depOriginallyWeak) {
         *weakRef = YES;
         char base[FN_MAX_NAME];
@@ -532,6 +571,14 @@ static NSString *FNPatchBinary(NSString *file,
                                NSString *appRoot, NSString *execDir, NSString *srcRoot,
                                NSDictionary<NSString *, NSString *> *shimTargets,
                                FNFileOutcome *out) {
+    // Everything that takes part in a prefix comparison must be in the same
+    // canonical form (see FNCanonicalPath for the /var vs /private/var war
+    // story); the caller's paths are canonicalized again here so no caller
+    // can reintroduce the mismatch.
+    file = FNCanonicalPath(file);
+    appRoot = FNCanonicalPath(appRoot);
+    execDir = FNCanonicalPath(execDir);
+    srcRoot = FNCanonicalPath(srcRoot);
     FNMachO m;
     FNBuffer owned;
     FNError err = FNMachOAnalyzeFile(file.fileSystemRepresentation, &m, &owned);
@@ -815,7 +862,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
 /// Returns the list of blocking problems; empty when the bundle looks loadable.
 + (NSArray<NSString *> *)preflightProblemsForBundleAtPath:(NSString *)bundlePath
                                                 skipPaths:(NSSet<NSString *> *)skipPaths {
-    bundlePath = bundlePath.stringByResolvingSymlinksInPath;
+    bundlePath = FNCanonicalPath(bundlePath);
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSString *> *problems = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSSet<NSString *> *> *exportCache = [NSMutableDictionary dictionary];
@@ -871,7 +918,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
             if (FNResolveDyldPath(dep, loaderDir.fileSystemRepresentation,
                                   execDir.fileSystemRepresentation,
                                   combined, combinedCount, resolved, sizeof(resolved))) {
-                abs = [[NSString stringWithUTF8String:resolved] stringByStandardizingPath];
+                abs = FNCanonicalPath([NSString stringWithUTF8String:resolved]);
             }
             NSString *target = abs;
             BOOL ok = NO;
@@ -956,8 +1003,8 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
 + (BOOL)convertMacAppAtPath:(NSString *)macApp
               intoPayloadAt:(NSString *)payload
                       error:(NSError **)error {
-    macApp = macApp.stringByResolvingSymlinksInPath;
-    payload = payload.stringByResolvingSymlinksInPath;
+    macApp = FNCanonicalPath(macApp);
+    payload = FNCanonicalPath(payload);
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *contents = [macApp stringByAppendingPathComponent:@"Contents"];
     NSDictionary *srcInfo = [NSDictionary dictionaryWithContentsOfFile:
@@ -1292,6 +1339,94 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
         return NO;
     }
     return [self convertMacAppAtPath:app intoPayloadAt:payload error:error];
+}
+
++ (NSString *)canonicalPath:(NSString *)path {
+    if (path.length == 0) return path;
+    return [[path stringByStandardizingPath] stringByResolvingSymlinksInPath];
+}
+
++ (NSDictionary *)repreflightInstalledBundleAtPath:(NSString *)bundlePath {
+    NSDictionary *report = [self compatibilityReportForBundleAtPath:bundlePath];
+    if (!report) return nil;
+    NSMutableDictionary *mutableReport = [report mutableCopy];
+    NSMutableDictionary *summary =
+        [(report[@"summary"] ?: @{}) mutableCopy];
+    NSFileManager *fm = NSFileManager.defaultManager;
+
+    // Trust the Fenestra shims (the conversion-time preflight skips them the
+    // same way; here they are already signed as part of the app bundle).
+    NSMutableSet<NSString *> *skipPaths = [NSMutableSet set];
+    NSString *shimsDir = [[bundlePath stringByAppendingPathComponent:@"Fenestra"]
+        stringByAppendingPathComponent:@"Shims"];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:shimsDir error:nil] ?: @[]) {
+        if (![name.pathExtension isEqualToString:@"framework"]) continue;
+        NSMutableArray<NSString *> *fwFiles = [NSMutableArray array];
+        FNCollectFiles([shimsDir stringByAppendingPathComponent:name], fwFiles);
+        for (NSString *f in fwFiles) {
+            [skipPaths addObject:[f substringFromIndex:bundlePath.length + 1]];
+        }
+    }
+
+    NSArray<NSString *> *problems =
+        [self preflightProblemsForBundleAtPath:bundlePath skipPaths:skipPaths];
+
+    // Merge with the blocking problems recorded at conversion time (they stay
+    // - a problem at conversion time does not disappear because the file
+    // layout moved), deduplicated.
+    NSMutableArray<NSString *> *blockingAll =
+        [NSMutableArray arrayWithArray:summary[@"blockingProblems"] ?: @[]];
+    for (NSString *p in problems) {
+        if (![blockingAll containsObject:p]) [blockingAll addObject:p];
+    }
+    NSSet<NSString *> *unresolved =
+        [NSSet setWithArray:summary[@"unresolvedDependencies"] ?: @[]];
+    BOOL preflightOK = (blockingAll.count == 0);
+
+    summary[@"preflightPassed"] = @(preflightOK);
+    summary[@"canLaunch"] = @(preflightOK);
+    summary[@"likelyRunnable"] = @(preflightOK && unresolved.count == 0);
+    summary[@"blockingProblems"] = blockingAll;
+    summary[@"blockingProblemCount"] = @(blockingAll.count);
+    NSString *text;
+    if (!preflightOK) {
+        text = [NSString stringWithFormat:@"Blocked: %@", blockingAll.firstObject];
+    } else if (unresolved.count) {
+        text = [NSString stringWithFormat:
+            @"%lu binaries converted, %lu optional (weak) dependencies unresolved",
+            (unsigned long)[summary[@"binariesPatched"] ?: @0 unsignedLongValue],
+            (unsigned long)unresolved.count];
+    } else {
+        text = [NSString stringWithFormat:
+            @"%lu binaries converted, preflight passed at the installed location",
+            (unsigned long)[summary[@"binariesPatched"] ?: @0 unsignedLongValue]];
+    }
+    summary[@"text"] = text;
+    mutableReport[@"summary"] = summary;
+    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+    iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
+    mutableReport[@"preflightAt"] = @{
+        @"path": bundlePath,
+        @"date": [iso stringFromDate:NSDate.date],
+    };
+
+    NSData *json = [NSJSONSerialization dataWithJSONObject:mutableReport
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:nil];
+    if (json) {
+        [json writeToFile:[[bundlePath stringByAppendingPathComponent:@"FNCompatibilityReport.json"]
+            fileSystemRepresentation] atomically:YES];
+    }
+    // Keep the human-readable summary in Info.plist in sync.
+    if (text) {
+        NSString *plistPath = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:plistPath];
+        if (info.count) {
+            info[@"FNReportSummary"] = text;
+            [info writeToFile:plistPath atomically:YES];
+        }
+    }
+    return summary;
 }
 
 @end

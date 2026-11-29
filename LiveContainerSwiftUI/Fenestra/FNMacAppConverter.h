@@ -65,6 +65,23 @@ extern NSErrorDomain const FNMacAppConverterErrorDomain;
 /// joined dyld-style problem report.
 + (nullable NSString *)preflightBundleAtPath:(NSString *)bundlePath;
 
+/// Canonical absolute path: stringByStandardizingPath, then
+/// stringByResolvingSymlinksInPath - in that order (standardizing alone strips
+/// the "/private" prefix from "/private/var/...", while resolving expands
+/// "/var/..." to "/private/var/..."; the two mixed together used to split
+/// in-app paths into two irreconcilable forms).  Every absolute path that
+/// takes part in a prefix comparison must go through this.
++ (NSString *)canonicalPath:(NSString *)path;
+
+/// Re-run the dyld-simulating preflight on the bundle at its FINAL installed
+/// location (after it was moved out of the temporary import directory) and
+/// update FNCompatibilityReport.json / Info.plist accordingly.  The report
+/// written at conversion time reflects the temporary import directory; this
+/// makes "Preflight: Passed" mean "passed where the app will actually run".
+/// Returns the updated summary dictionary, or nil when the bundle has no
+/// Fenestra report (not a converted app).
++ (nullable NSDictionary *)repreflightInstalledBundleAtPath:(NSString *)bundlePath;
+
 @end
 
 NS_ASSUME_NONNULL_END
