@@ -1414,8 +1414,8 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
     if (json) {
-        [json writeToFile:[[bundlePath stringByAppendingPathComponent:@"FNCompatibilityReport.json"]
-            fileSystemRepresentation] atomically:YES];
+        [json writeToFile:[bundlePath stringByAppendingPathComponent:@"FNCompatibilityReport.json"]
+               atomically:YES];
     }
     // Keep the human-readable summary in Info.plist in sync.
     if (text) {
