@@ -100,12 +100,17 @@ def main():
 
         # Emission compiles to the expected shapes.
         src = gs.emit_source("Test", {"_kTISNotifySelectedKeyboardInputSourceChanged",
-                                      "_NSApplicationMain"}, {"Foo"})
+                                      "_NSApplicationMain",
+                                      "_$sSwiftMangledName3fooL"}, {"Foo"})
         check('CFStringRef const kTISNotifySelectedKeyboardInputSourceChanged = CFSTR(' in src,
               "k* constant emitted as a real CFStringRef")
         check("long NSApplicationMain(void)" in src and "weak" in src,
               "function emitted as a weak logging stub")
         check("@interface Foo : NSObject @end" in src, "class emitted")
+        check("__asm__" not in src,
+              "assembler-hostile names are skipped, not aliased")
+        check("_$sSwiftMangledName3fooL" in src,
+              "skipped names are listed in a comment")
 
     if failures == 0:
         print("generate_stubs parser test passed")

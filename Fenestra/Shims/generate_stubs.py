@@ -186,7 +186,7 @@ def emit_source(fw, symbols, classes, weak_data=False, exclude_classes=()):
              ]
     emitted_data = set()
     emitted_fn = set()
-    asm_alias = []
+    weird = []
     weak = "weak, " if weak_data else ""
     for c in sorted(classes):
         if not C_IDENT.match(c):
@@ -204,8 +204,11 @@ def emit_source(fw, symbols, classes, weak_data=False, exclude_classes=()):
             continue
         name = s[1:] if s.startswith("_") else s
         if not C_IDENT.match(name):
-            # C++-mangled or otherwise non-C name: plain symbol alias.
-            asm_alias.append(s)
+            # Swift-mangled or otherwise assembler-hostile name ($, .): there
+            # is no portable way to alias it in inline asm, and guests rarely
+            # import these directly.  Leave it unstubbed - if a load needs it,
+            # the symbol-gap report names it honestly.
+            weird.append(s)
             continue
         if is_data_symbol(name):
             if name in emitted_data:
@@ -222,8 +225,13 @@ def emit_source(fw, symbols, classes, weak_data=False, exclude_classes=()):
                 f'__attribute__((weak, used, noinline)) long {name}(void) '
                 f'{{ FNStubUnimplemented("{name}"); return 0; }}'
             )
-    for s in asm_alias:
-        lines.append(f'__asm__(".globl {s}\\n.set {s}, _FNStubGeneric");')
+    if weird:
+        lines.append("")
+        lines.append("// Not stubbed (assembler-hostile names, e.g. Swift-mangled):")
+        for s in weird[:40]:
+            lines.append(f"//   {s}")
+        if len(weird) > 40:
+            lines.append(f"//   ... and {len(weird) - 40} more")
     return "\n".join(lines) + "\n"
 
 
