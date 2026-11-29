@@ -1,20 +1,23 @@
 #!/bin/bash
-# Builds a synthetic arm64 macOS Test.app for the converter integration test
+# Builds synthetic arm64 macOS test apps for the converter integration test
 # (Fenestra/Tests/test_converter.m). Needs Xcode (macOS / GitHub Actions runner).
 # usage: Fenestra/Tests/make_test_app.sh <output-dir>
+#
+# Produces:
+#   <OUT>/Test.app         classic layout + a Unity-style dependency:
+#                          exe at Contents/MacOS/Test, dylib at
+#                          Contents/Frameworks/UnityPlayer.dylib, referenced as
+#                          @executable_path/../Frameworks/UnityPlayer.dylib.
+#   <OUT>/TestBlocked.app  strong dependency on a dylib that is NOT in the
+#                          bundle (converter must not weak-link it; the
+#                          preflight must report it as blocking).
 set -euo pipefail
 OUT="${1:?output dir}"
 rm -rf "$OUT"
-mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
+mkdir -p "$OUT"
 
-cat > "$OUT/main.c" <<'EOF'
-int main(void) { return 0; }
-EOF
-
-xcrun clang -arch arm64 -Wl,-headerpad_max_install_names \
-  -o "$OUT/Contents/MacOS/Test" "$OUT/main.c"
-
-cat > "$OUT/Contents/Info.plist" <<'EOF'
+make_plist() {
+    cat > "$1" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -26,5 +29,48 @@ cat > "$OUT/Contents/Info.plist" <<'EOF'
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>
 EOF
+}
 
-echo "built $OUT"
+# --- Test.app: Unity-style layout -----------------------------------------
+APP="$OUT/Test.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+
+cat > "$OUT/unityplayer.c" <<'EOF'
+int UnityPlayerVersion(void) { return 42; }
+EOF
+
+cat > "$OUT/main.c" <<'EOF'
+int UnityPlayerVersion(void);
+int main(void) { return UnityPlayerVersion() == 42 ? 0 : 1; }
+EOF
+
+xcrun clang -arch arm64 -dynamiclib \
+  -install_name "@executable_path/../Frameworks/UnityPlayer.dylib" \
+  -o "$APP/Contents/Frameworks/UnityPlayer.dylib" "$OUT/unityplayer.c"
+
+xcrun clang -arch arm64 -Wl,-headerpad_max_install_names \
+  -o "$APP/Contents/MacOS/Test" "$OUT/main.c" \
+  "$APP/Contents/Frameworks/UnityPlayer.dylib"
+
+make_plist "$APP/Contents/Info.plist"
+
+# --- TestBlocked.app: missing mandatory dependency -------------------------
+BLK="$OUT/TestBlocked.app"
+mkdir -p "$BLK/Contents/MacOS" "$BLK/Contents/Frameworks"
+
+cat > "$OUT/blocked_main.c" <<'EOF'
+int MissingLibraryFunction(void);
+int main(void) { return MissingLibraryFunction(); }
+EOF
+
+xcrun clang -arch arm64 -dynamiclib \
+  -install_name "@rpath/IsMissing.dylib" \
+  -o "$OUT/IsMissing.dylib" "$OUT/unityplayer.c"
+
+xcrun clang -arch arm64 -Wl,-headerpad_max_install_names \
+  -o "$BLK/Contents/MacOS/Test" "$OUT/blocked_main.c" "$OUT/IsMissing.dylib"
+rm "$OUT/IsMissing.dylib"
+
+make_plist "$BLK/Contents/Info.plist"
+
+echo "built $APP and $BLK"

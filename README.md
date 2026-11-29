@@ -105,11 +105,18 @@ arm64 build of the AppKit shim, and the macOS converter integration test.
 
 * **Implemented and built locally:** `FNMachO.c` and its host-side unit tests
   (Windows, clang / llvm-mingw 23.1.6). All 10 test groups pass.
-* **Green in CI (GitHub Actions):** all three `fenestra-tests` jobs — the Linux unit tests,
-  an iOS arm64 build of `AppKit.framework`, and the macOS converter integration test
-  (a synthetic arm64 `Test.app` converted end to end with the hybrid layout and report).
-  The full app also archives: `LiveContainer.ipa` and `LiveContainer+SideStore.ipa` are built
-  by `Xcode - Build` and published as a nightly release.
+* **Implemented (CI verification pending):** the launch preflight —
+  `dlopen_preflight`-based system library detection (fixes false "unresolved"
+  for shared-cache libraries), the blocking/optional dependency policy
+  (missing *mandatory* libraries are never weak-linked; they are reported
+  instead of crashing on a NULL symbol), a dyld-simulating preflight over the
+  converted bundle, per-dependency path diagnostics, a `FNLaunchLog.txt` error
+  journal, and Unity-layout integration tests.
+* **Green in CI (GitHub Actions):** all three `fenestra-tests` jobs for the
+  previous converter version — the Linux unit tests, an iOS arm64 build of
+  `AppKit.framework`, and the macOS converter integration test. The full app
+  also archives: `LiveContainer.ipa` and `LiveContainer+SideStore.ipa` are
+  built by `Xcode - Build` and published as a nightly release.
 * **Implemented, never compiled locally:** the ObjC/Swift parts were first compiled by CI.
 * **Not tested on simulator or device:** launching a real macOS app. A green CI build is
   **not** proof that anything works on an iPhone.

@@ -7,6 +7,7 @@
 #import "FNMacAppConverter.h"
 #import "FNMachO.h"
 
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,10 +199,20 @@ static NSString *FNVersionlessPath(NSString *path) {
     return [fwRoot stringByAppendingPathComponent:tail];
 }
 
+// iOS >= 13 keeps most system libraries in the dyld shared cache: they do not
+// exist as files on disk, so fileExistsAtPath: reports NO for nearly every
+// /System/Library and /usr/lib binary and everything ends up in "unresolved".
+// dlopen_preflight consults dyld's own view of the world (including the shared
+// cache) without actually loading the library.
 static BOOL FNDevicePathExists(NSString *path, NSMutableDictionary<NSString *, NSNumber *> *cache) {
     NSNumber *cached = cache[path];
     if (cached) return cached.boolValue;
-    BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:path];
+    BOOL exists;
+    if ([path hasPrefix:@"/System/Library/"] || [path hasPrefix:@"/usr/lib/"]) {
+        exists = dlopen_preflight(path.fileSystemRepresentation) != 0;
+    } else {
+        exists = [NSFileManager.defaultManager fileExistsAtPath:path];
+    }
     cache[path] = @(exists);
     return exists;
 }
@@ -229,6 +240,10 @@ static NSString *FNInAppFrameworkFallback(NSString *appRoot, NSString *depStr) {
     ];
     for (NSString *root in roots) {
         NSString *candidate = [root stringByAppendingPathComponent:rel];
+        // Standardize: collapse "." and ".." so the caller never sees a
+        // mid-path ".." component that would later leak into "@loader_path"
+        // rewrites (the "@loader_path/../../Foo.dylib" class of bugs).
+        candidate = candidate.stringByStandardizingPath;
         if ([fm fileExistsAtPath:candidate]) return candidate;
         NSString *versionless = FNVersionlessPath(candidate);
         if (versionless && [fm fileExistsAtPath:versionless]) return versionless;
@@ -255,7 +270,8 @@ static NSString *FNInAppFrameworkFallback(NSString *appRoot, NSString *depStr) {
 @property (nonatomic) int rpathsAdded;
 @property (nonatomic) int rpathsRewritten;
 @property (nonatomic) int commandsDropped;
-@property (nonatomic, strong) NSMutableArray<NSString *> *unresolved;   // framework/library names
+@property (nonatomic, strong) NSMutableArray<NSString *> *unresolved;   // optional (weak) names missing on this device
+@property (nonatomic, strong) NSMutableArray<NSString *> *blocking;     // required deps that cannot resolve; launch would abort
 @property (nonatomic, strong) NSMutableArray<NSString *> *notes;
 @end
 
@@ -263,6 +279,7 @@ static NSString *FNInAppFrameworkFallback(NSString *appRoot, NSString *depStr) {
 - (instancetype)init {
     if ((self = [super init])) {
         _unresolved = [NSMutableArray array];
+        _blocking = [NSMutableArray array];
         _notes = [NSMutableArray array];
     }
     return self;
@@ -270,16 +287,28 @@ static NSString *FNInAppFrameworkFallback(NSString *appRoot, NSString *depStr) {
 @end
 
 // Decide where a dependency must point in the converted layout.
+//   depOriginallyWeak  YES when the app itself declared this dependency weak
+//                      (LC_LOAD_WEAK_DYLIB).  Only then may we turn a missing
+//                      library into a weak import: an absent *mandatory*
+//                      dependency must stay mandatory, otherwise a clear load
+//                      error becomes a NULL-symbol crash (EXC_BAD_ACCESS at
+//                      PC=0).  Missing mandatory deps are recorded in
+//                      `blocking` instead.
+//   fileRel            path of the binary being patched, relative to appRoot
+//                      (for diagnostics only).
 //   *target   receives the rewrite destination (may be NULL: keep the path)
 //   *weakRef  set to YES when the dependency should be weak-linked instead
 // Returns YES when the dependency was handled.
 static BOOL FNPlanDependency(const char *dep,
+                             BOOL depOriginallyWeak,
+                             NSString *fileRel,
                              NSString *fileDirOld, NSString *fileNew, NSString *execDir,
                              NSString *appRoot, NSString *srcRoot,
                              const char *const *rpaths, size_t rpathCount,
                              NSDictionary<NSString *, NSString *> *shimTargets,
                              NSMutableDictionary<NSString *, NSNumber *> *devCache,
                              NSMutableArray<NSString *> *unresolvedNames,
+                             NSMutableArray<NSString *> *blocking,
                              NSMutableArray<NSString *> *notes,
                              NSString * __autoreleasing * _Nullable target, BOOL *weakRef) {
     *target = nil;
@@ -302,23 +331,35 @@ static BOOL FNPlanDependency(const char *dep,
     NSString *depStr = [NSString stringWithUTF8String:dep];
     if (!depStr) depStr = @"";
 
-    // 2. System libraries: normalize versioned paths, keep what iOS has,
-    //    weak-link what it does not.
+    // 2. System libraries: normalize versioned paths, keep what iOS has.
     if ([depStr hasPrefix:@"/System/Library/"] || [depStr hasPrefix:@"/usr/lib/"]) {
         NSString *flat = isFramework ? FNFlatFrameworkPath(depStr) : depStr;
         if (FNDevicePathExists(flat, devCache)) {
             if (![flat isEqualToString:depStr]) *target = flat;
             return YES;
         }
-        // Not present on this device: leave the path but make it weak.
-        *weakRef = YES;
-        if (isFramework) {
-            [unresolvedNames addObject:[NSString stringWithUTF8String:fwName]];
+        // Genuinely absent from this iOS device (e.g. OpenGL, Carbon).
+        if (depOriginallyWeak) {
+            // The app weak-linked it itself: safe to stay weak.
+            *weakRef = YES;
+            if (isFramework) {
+                [unresolvedNames addObject:[NSString stringWithUTF8String:fwName]];
+            } else {
+                char base[FN_MAX_NAME];
+                FNBasename(dep, base, sizeof(base));
+                [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+            }
         } else {
-            char base[FN_MAX_NAME];
-            FNBasename(dep, base, sizeof(base));
-            [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+            // Mandatory: keep it mandatory.  The launch preflight reports this
+            // as a clear dyld error instead of crashing on a NULL symbol.
+            // NB: not added to unresolvedNames - that list feeds the patcher's
+            // weakUnresolved option, and this one must stay mandatory.
+            [blocking addObject:[NSString stringWithFormat:
+                @"%@ (from %@): %@ is not available on iOS and the app requires it",
+                flat, fileRel, depStr]];
         }
+        // Rewrite to the flat path either way: the load error names a real file.
+        if (![flat isEqualToString:depStr]) *target = flat;
         return YES;
     }
 
@@ -327,9 +368,9 @@ static BOOL FNPlanDependency(const char *dep,
     if (dep[0] == '@') {
         char resolved[FN_MAX_PATH];
         if (FNResolveDyldPath(dep, fileDirOld.fileSystemRepresentation,
-                               execDir.fileSystemRepresentation,
-                               rpaths, rpathCount, resolved, sizeof(resolved))) {
-            abs = [NSString stringWithUTF8String:resolved];
+                              execDir.fileSystemRepresentation,
+                              rpaths, rpathCount, resolved, sizeof(resolved))) {
+            abs = [[NSString stringWithUTF8String:resolved] stringByStandardizingPath];
         }
         if (!abs || ![abs hasPrefix:appRoot]) {
             NSString *fallback = FNInAppFrameworkFallback(appRoot, depStr);
@@ -337,20 +378,42 @@ static BOOL FNPlanDependency(const char *dep,
         }
         if (!abs) {
             // Unresolvable @rpath: dyld may still find it at runtime via the
-            // standard rpaths we add; keep the path as-is.
+            // standard rpaths we add; keep the path as-is and let the preflight
+            // decide with the real converted layout.
+            [notes addObject:[NSString stringWithFormat:
+                @"%@ (from %@): @rpath could not be resolved at conversion time; "
+                 "the launch preflight verifies it", depStr, fileRel]];
             return YES;
         }
     } else {
         // Absolute path: usually the build machine's path or the src bundle.
         NSRange marker = [depStr rangeOfString:@"/Contents/"];
         if (srcRoot.length && [depStr hasPrefix:srcRoot]) {
-            abs = [appRoot stringByAppendingPathComponent:[depStr substringFromIndex:srcRoot.length]];
+            abs = [[appRoot stringByAppendingPathComponent:
+                [depStr substringFromIndex:srcRoot.length]] stringByStandardizingPath];
         } else if (marker.location != NSNotFound) {
-            abs = [appRoot stringByAppendingPathComponent:
-                [depStr substringFromIndex:marker.location + 1]];   // "Contents/..."
+            abs = [[appRoot stringByAppendingPathComponent:
+                [depStr substringFromIndex:marker.location + 1]] stringByStandardizingPath];   // "Contents/..."
         } else {
-            abs = depStr;
+            abs = nil;   // outside the app entirely
         }
+    }
+
+    if (!abs) {
+        // Dependency outside the app: keep what the device has, otherwise
+        // follow the weak/blocking policy.
+        if (FNDevicePathExists(depStr, devCache)) return YES;
+        if (depOriginallyWeak) {
+            *weakRef = YES;
+            char base[FN_MAX_NAME];
+            FNBasename(dep, base, sizeof(base));
+            [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+            return YES;
+        }
+        [blocking addObject:[NSString stringWithFormat:
+            @"%@ (from %@): required library is neither in the bundle nor on this device",
+            depStr, fileRel]];
+        return YES;
     }
 
     NSString *mapped = FNMapOldLayoutToNew(appRoot, abs);
@@ -367,29 +430,53 @@ static BOOL FNPlanDependency(const char *dep,
         }
     }
     if (!rel) rel = FNAppRelativeDyldPath(appRoot, mapped);
+    NSLog(@"[Fenestra] %@: dep %@ -> abs=%@ mapped=%@ rel=%@%@",
+          fileRel, depStr, abs, mapped, rel, depOriginallyWeak ? @" (weak)" : @"");
     if (rel) {
         if (![fm fileExistsAtPath:mapped]) {
-            [notes addObject:
-                [NSString stringWithFormat:@"%@ -> %@ (missing in bundle, weak-linked)", depStr, rel]];
-            *weakRef = YES;
-            if (isFramework) {
-                [unresolvedNames addObject:[NSString stringWithUTF8String:fwName]];
+            if (depOriginallyWeak) {
+                [notes addObject:
+                    [NSString stringWithFormat:@"%@ -> %@ (missing in bundle, weak-linked)", depStr, rel]];
+                *weakRef = YES;
+                if (isFramework) {
+                    [unresolvedNames addObject:[NSString stringWithUTF8String:fwName]];
+                } else {
+                    char base[FN_MAX_NAME];
+                    FNBasename(dep, base, sizeof(base));
+                    [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+                }
             } else {
-                char base[FN_MAX_NAME];
-                FNBasename(dep, base, sizeof(base));
-                [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+                // Mandatory library missing from the bundle.  Point at the
+                // canonical location (a drop-in Replacement with this name
+                // fixes it) but keep it mandatory and record it as blocking.
+                // NB: not added to unresolvedNames - that list feeds the
+                // patcher's weakUnresolved option, and this stays mandatory.
+                [notes addObject:
+                    [NSString stringWithFormat:@"%@ -> %@ (missing in bundle, required)", depStr, rel]];
+                [blocking addObject:[NSString stringWithFormat:
+                    @"%@ (from %@): required library is missing from the bundle at %@",
+                    depStr, fileRel, mapped]];
             }
         }
         *target = rel;
         return YES;
     }
 
-    // Resolved outside the app: keep if the device has it, else weak-link.
+    // Resolved outside the app: keep if the device has it, else follow policy.
     if (FNDevicePathExists(mapped, devCache)) {
         *target = mapped;
         return YES;
     }
-    *weakRef = YES;
+    if (depOriginallyWeak) {
+        *weakRef = YES;
+        char base[FN_MAX_NAME];
+        FNBasename(dep, base, sizeof(base));
+        [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+        return YES;
+    }
+    [blocking addObject:[NSString stringWithFormat:
+        @"%@ (from %@): required library is neither in the bundle nor on this device (%@)",
+        depStr, fileRel, mapped]];
     return YES;
 }
 
@@ -439,17 +526,22 @@ static NSString *FNPatchBinary(NSString *file,
     }
 
     NSString *fileDirOld = FNOldLoaderDir(appRoot, file);
+    NSString *fileRel = file.length > appRoot.length + 1
+        ? [file substringFromIndex:appRoot.length + 1] : file.lastPathComponent;
     NSMutableDictionary<NSString *, NSNumber *> *devCache = [NSMutableDictionary dictionary];
     FNRewriteList rw = {0};
 
     for (size_t i = 0; i < m.dylibCount; i++) {
         if (m.dylibs[i].cmd == FN_LC_ID_DYLIB) continue;
         const char *dep = m.dylibs[i].path;
+        // Only the app's own weak declarations (LC_LOAD_WEAK_DYLIB) make a
+        // dependency weak-able; everything else is mandatory.
+        BOOL depOriginallyWeak = (m.dylibs[i].cmd == FN_LC_LOAD_WEAK_DYLIB);
         NSString *target = nil;
         BOOL weak = NO;
-        FNPlanDependency(dep, fileDirOld, file, execDir, appRoot, srcRoot,
+        FNPlanDependency(dep, depOriginallyWeak, fileRel, fileDirOld, file, execDir, appRoot, srcRoot,
                          rpaths, m.rpathCount, shimTargets, devCache,
-                         out.unresolved, out.notes, &target, &weak);
+                         out.unresolved, out.blocking, out.notes, &target, &weak);
         // A single rewrite carries both the new path and the weak flag: dyld only
         // applies the first matching rewrite, so two entries would drop the flag.
         if (target) {
@@ -641,6 +733,180 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
     return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 }
 
+// ---------------------------------------------------------------------------
+// Launch preflight
+// ---------------------------------------------------------------------------
+
+// Best-effort export set of an in-bundle binary (symtab-based).  Returns nil
+// when the binary has no symbol table to look at.
+static NSSet<NSString *> *FNExportSetOfBinary(NSString *path) {
+    FNMachO m;
+    FNBuffer owned;
+    FNError err = FNMachOAnalyzeFile(path.fileSystemRepresentation, &m, &owned);
+    if (err != FN_OK || !m.importsAvailable) {
+        FNBufferFree(&owned);
+        return nil;
+    }
+    NSMutableSet<NSString *> *set = [NSMutableSet set];
+    for (size_t i = 0; i < m.exportCount; i++) {
+        [set addObject:[NSString stringWithUTF8String:m.exports[i].name]];
+    }
+    FNBufferFree(&owned);
+    return set.count ? set : nil;
+}
+
+static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
+    if ([set containsObject:name]) return YES;
+    if ([name hasPrefix:@"_"]) return [set containsObject:[name substringFromIndex:1]];
+    return [set containsObject:[@"_" stringByAppendingString:name]];
+}
+
+/// Simulate what dyld will do when loading this converted bundle: every
+/// mandatory dependency of every Mach-O must resolve (to a file in the bundle
+/// or a system library available through the dyld shared cache), and imports
+/// bound to in-bundle libraries must exist there (best-effort, symtab-based).
+/// Binaries in `skipPaths` (the Fenestra shims) are trusted.
+/// Returns the list of blocking problems; empty when the bundle looks loadable.
++ (NSArray<NSString *> *)preflightProblemsForBundleAtPath:(NSString *)bundlePath
+                                                skipPaths:(NSSet<NSString *> *)skipPaths {
+    bundlePath = bundlePath.stringByResolvingSymlinksInPath;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSSet<NSString *> *> *exportCache = [NSMutableDictionary dictionary];
+
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    FNCollectFiles(bundlePath, files);
+    for (NSString *file in files) {
+        if (!FNIsMachOFile(file)) continue;
+        NSString *rel = [file substringFromIndex:bundlePath.length + 1];
+        if (skipPaths && [skipPaths containsObject:rel]) continue;
+
+        FNMachO m;
+        FNBuffer owned;
+        FNError err = FNMachOAnalyzeFile(file.fileSystemRepresentation, &m, &owned);
+        if (err != FN_OK) { FNBufferFree(&owned); continue; }   // dyld will report these itself
+        if (m.cputype != FN_CPU_TYPE_ARM64) {
+            FNBufferFree(&owned);
+            continue;
+        }
+        if (m.isEncrypted) {
+            if (problems.count < 12) {
+                [problems addObject:[NSString stringWithFormat:
+                    @"%@: FairPlay-encrypted Mach-O cannot be loaded", rel]];
+            }
+            FNBufferFree(&owned);
+            continue;
+        }
+
+        // rpaths of this binary (already rewritten to @loader_path form).
+        const char **rpaths = NULL;
+        if (m.rpathCount) {
+            rpaths = (const char **)malloc(m.rpathCount * sizeof(char *));
+            for (size_t i = 0; i < m.rpathCount; i++) rpaths[i] = m.rpaths[i].path;
+        }
+        NSString *loaderDir = file.stringByDeletingLastPathComponent;
+        // The guest executable is the bundle-root binary, so @executable_path
+        // and the standard rpaths resolve against the bundle root.
+        NSString *execDir = bundlePath;
+        size_t combinedCount = m.rpathCount + kFNStandardRPathCount;
+        const char **combined = (const char **)malloc(combinedCount * sizeof(char *));
+        for (size_t i = 0; i < m.rpathCount; i++) combined[i] = rpaths[i];
+        for (size_t i = 0; i < kFNStandardRPathCount; i++) combined[m.rpathCount + i] = kFNStandardRPaths[i];
+
+        for (size_t i = 0; i < m.dylibCount; i++) {
+            uint32_t cmd = m.dylibs[i].cmd;
+            if (cmd == FN_LC_ID_DYLIB) continue;
+            if (cmd == FN_LC_LOAD_WEAK_DYLIB || cmd == FN_LC_LAZY_LOAD_DYLIB) continue;
+            const char *dep = m.dylibs[i].path;
+            if (problems.count >= 12) break;
+
+            char resolved[FN_MAX_PATH];
+            NSString *abs = nil;
+            if (FNResolveDyldPath(dep, loaderDir.fileSystemRepresentation,
+                                  execDir.fileSystemRepresentation,
+                                  combined, combinedCount, resolved, sizeof(resolved))) {
+                abs = [[NSString stringWithUTF8String:resolved] stringByStandardizingPath];
+            }
+            NSString *target = abs;
+            BOOL ok = NO;
+            if (!abs) {
+                // dyld falls back to /usr/lib and /Library/Frameworks for bare
+                // names; treat unresolvable paths as missing.
+                ok = NO;
+            } else if ([abs hasPrefix:@"/System/Library/"] || [abs hasPrefix:@"/usr/lib/"]) {
+                NSString *flat = [FNFlatFrameworkPath(abs) stringByStandardizingPath];
+                target = flat;
+                ok = dlopen_preflight(flat.fileSystemRepresentation) != 0;
+            } else {
+                ok = [fm fileExistsAtPath:abs];
+                NSString *versionless = ok ? nil : FNVersionlessPath(abs);
+                if (!ok && versionless && [fm fileExistsAtPath:versionless]) {
+                    ok = YES;
+                    target = versionless;
+                }
+            }
+            if (!ok) {
+                [problems addObject:[NSString stringWithFormat:
+                    @"dyld: Library not loaded: %@\n  Referenced from: %@\n  Reason: image not found (%@)",
+                    [NSString stringWithUTF8String:dep], rel, target ?: @"path could not be resolved"]];
+                continue;
+            }
+
+            // Best-effort symbol coverage for imports bound to in-bundle dylibs.
+            // System libraries are skipped: their re-export stubs do not carry
+            // the real symbols in a symbol table, and dyld itself validates
+            // strong binds at load time anyway.
+            if (m.importsFromChainedFixups && m.importsAvailable &&
+                [target hasPrefix:bundlePath]) {
+                NSSet<NSString *> *exports = exportCache[target];
+                if (!exports) {
+                    exports = FNExportSetOfBinary(target);
+                    if (exports) exportCache[target] = exports;
+                }
+                if (exports) {
+                    for (size_t j = 0; j < m.importCount; j++) {
+                        FNImport *imp = &m.imports[j];
+                        if (imp->weak) continue;
+                        uint8_t ord = imp->ordinal;
+                        if (ord == FN_SELF_LIBRARY_ORDINAL || ord >= FN_DYNAMIC_LOOKUP_ORDINAL) continue;
+                        const FNDylib *depLib = FNMachODylibForOrdinal(m, ord);
+                        if (!depLib) continue;
+                        char depResolved[FN_MAX_PATH];
+                        if (!FNResolveDyldPath(depLib->path, loaderDir.fileSystemRepresentation,
+                                               execDir.fileSystemRepresentation,
+                                               combined, combinedCount,
+                                               depResolved, sizeof(depResolved))) {
+                            continue;
+                        }
+                        NSString *depAbs = [[NSString stringWithUTF8String:depResolved]
+                            stringByStandardizingPath];
+                        if (![depAbs isEqualToString:target]) continue;
+                        NSString *sym = [NSString stringWithUTF8String:imp->name];
+                        if (!FNSetHasSymbolFlexible(exports, sym)) {
+                            if (problems.count < 12) {
+                                [problems addObject:[NSString stringWithFormat:
+                                    @"dyld: Symbol not found: %@\n  Referenced from: %@\n  Expected in: %@",
+                                    sym, rel, [target substringFromIndex:bundlePath.length + 1]]];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        free(combined);
+        free(rpaths);
+        FNBufferFree(&owned);
+    }
+    return problems;
+}
+
+/// Convenience: nil when the bundle passes the preflight, otherwise a joined
+/// dyld-style problem report (also written to the compatibility report).
++ (NSString *)preflightBundleAtPath:(NSString *)bundlePath {
+    NSArray *problems = [self preflightProblemsForBundleAtPath:bundlePath skipPaths:nil];
+    return problems.count ? [problems componentsJoinedByString:@"\n"] : nil;
+}
+
 + (BOOL)convertMacAppAtPath:(NSString *)macApp
               intoPayloadAt:(NSString *)payload
                       error:(NSError **)error {
@@ -830,6 +1096,7 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
             @"weakLinked": @(out.weakLinked),
             @"rpathsAdded": @(out.rpathsAdded),
             @"unresolved": out.unresolved ?: @[],
+            @"blocking": out.blocking ?: @[],
             @"notes": out.notes ?: @[],
         }];
     }
@@ -858,6 +1125,27 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
              "Fenestra only runs arm64 apps.");
         return NO;
     }
+
+    // 8. Launch preflight: simulate dyld over the converted bundle.  Blocking
+    //    problems end up in the report and are re-checked at launch, so the
+    //    user gets a precise error instead of a SIGKILL on a NULL symbol.
+    NSMutableArray<NSString *> *blockingAll = [NSMutableArray array];
+    for (NSDictionary *b in binaries) {
+        [blockingAll addObjectsFromArray:b[@"blocking"] ?: @[]];
+    }
+    NSMutableSet<NSString *> *skipPaths = [NSMutableSet set];
+    for (NSString *name in shimsInstalled) {
+        NSString *fwDir = [rootFw stringByAppendingPathComponent:name];
+        NSMutableArray<NSString *> *fwFiles = [NSMutableArray array];
+        FNCollectFiles(fwDir, fwFiles);
+        for (NSString *f in fwFiles) {
+            [skipPaths addObject:[f substringFromIndex:dest.length + 1]];
+        }
+    }
+    NSArray<NSString *> *preflightProblems =
+        [self preflightProblemsForBundleAtPath:dest skipPaths:skipPaths];
+    for (NSString *p in preflightProblems) [blockingAll addObject:p];
+    BOOL preflightOK = (blockingAll.count == 0);
 
     // 8. iOS-ified Info.plist at the bundle root.  Contents/Info.plist stays original.
     NSMutableDictionary *info = [srcInfo mutableCopy];
@@ -891,10 +1179,21 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
     if (notes.count) info[@"FNConversionNotes"] = notes;
 
     // 9. Machine-readable compatibility report (also shown in the app UI).
+    //    "canLaunch"/"likelyRunnable" come from the preflight, not from hope.
     NSSet<NSString *> *unresolvedSet = [NSSet setWithArray:unresolvedAll];
-    NSString *summaryText = [NSString stringWithFormat:
-        @"%d binaries converted, %lu dependencies unresolved",
-        patchedCount, (unsigned long)unresolvedSet.count];
+    NSString *summaryText;
+    if (!preflightOK) {
+        summaryText = [NSString stringWithFormat:
+            @"Blocked: %@", blockingAll.firstObject];
+    } else if (unresolvedSet.count) {
+        summaryText = [NSString stringWithFormat:
+            @"%d binaries converted, %lu optional (weak) dependencies unresolved",
+            patchedCount, (unsigned long)unresolvedSet.count];
+    } else {
+        summaryText = [NSString stringWithFormat:
+            @"%d binaries converted, preflight passed with no blocking problems",
+            patchedCount];
+    }
     info[@"FNReportSummary"] = summaryText;
     if (![info writeToFile:[dest stringByAppendingPathComponent:@"Info.plist"] atomically:YES]) {
         if (error) *error = FNMakeError(FN_ERR_INFO_WRITE, @"Could not write the converted Info.plist.");
@@ -905,18 +1204,21 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
     iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
     NSString *convertedAt = [iso stringFromDate:NSDate.date];
     NSDictionary *report = @{
-        @"formatVersion": @1,
+        @"formatVersion": @2,
         @"convertedAt": convertedAt,
         @"source": macApp.lastPathComponent,
         @"executable": exeName,
         @"summary": @{
-            @"canLaunch": @YES,
-            @"likelyRunnable": @(unresolvedSet.count == 0),
+            @"canLaunch": @(preflightOK),
+            @"likelyRunnable": @(preflightOK && unresolvedSet.count == 0),
+            @"preflightPassed": @(preflightOK),
             @"binariesPatched": @(patchedCount),
             @"intelOnlyBinaries": intelOnly,
             @"encryptedBinaries": encrypted,
             @"unresolvedDependencyCount": @(unresolvedSet.count),
             @"unresolvedDependencies": unresolvedSet.allObjects,
+            @"blockingProblemCount": @(blockingAll.count),
+            @"blockingProblems": blockingAll,
             @"shimsInstalled": shimsInstalled,
             @"replacements": replacementNotes,
             @"notes": notes,

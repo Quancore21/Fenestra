@@ -20,6 +20,26 @@
 
 extern char **environ;
 static int (*appMain)(int, char**, char**);
+
+// Append a launch error to <guest bundle>/FNLaunchLog.txt so that the whole
+// dyld/preflight error text survives for later inspection (the in-app alert
+// only shows it once).
+static void FNAppendLaunchLog(NSString *bundlePath, NSString *message) {
+    if (bundlePath.length == 0 || message.length == 0) return;
+    NSString *logPath = [bundlePath stringByAppendingPathComponent:@"FNLaunchLog.txt"];
+    NSString *entry = [NSString stringWithFormat:@"[%@] %@\n\n",
+        [[NSDate date] descriptionWithLocale:nil], message];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (!fh) {
+        [entry writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    [fh seekToEndOfFile];
+    NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
+    if (data) [fh writeData:data];
+    [fh closeFile];
+}
+
 NSUserDefaults *lcUserDefaults;
 NSUserDefaults *lcSharedDefaults;
 NSString *lcAppGroupPath;
@@ -459,6 +479,26 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     const char *appExecPath = appBundle.executablePath.fileSystemRepresentation;
     *path = appExecPath;
     overwriteExecPath(appExecPath);
+
+    // Fenestra: preflight a converted macOS app before loading it.  dyld
+    // aborts the whole process on a missing mandatory library, which used to
+    // surface as EXC_BAD_ACCESS at PC=0 from invokeAppMain; dlopen_preflight
+    // validates the whole dependency tree (dyld shared cache included) and
+    // reports the exact reason without loading anything.
+    NSDictionary *guestRootInfo = [NSDictionary dictionaryWithContentsOfFile:
+        [bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+    if([guestRootInfo[@"FNConvertedFromMacOS"] boolValue]) {
+        if(!dlopen_preflight(appExecPath)) {
+            const char *preflightErr = dlerror();
+            appError = preflightErr ? @(preflightErr)
+                : @"Fenestra preflight: the converted macOS app cannot be loaded by dyld";
+            NSLog(@"[LCBootstrap] Fenestra preflight failed: %@", appError);
+            FNAppendLaunchLog(appBundle.bundlePath,
+                [@"preflight failed:\n" stringByAppendingString:appError]);
+            *path = oldPath;
+            return appError;
+        }
+    }
     
     // Overwrite NSUserDefaults
     if([guestAppInfo[@"doUseLCBundleId"] boolValue]) {
@@ -676,6 +716,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
             appError = @"dlopen: an unknown error occurred";
         }
         NSLog(@"[LCBootstrap] %@", appError);
+        FNAppendLaunchLog(appBundle.bundlePath, appError);
         *path = oldPath;
         return appError;
     }
@@ -709,6 +750,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if (!is32bit && ![appBundle loadAndReturnError:&error]) {
         appError = error.localizedDescription;
         NSLog(@"[LCBootstrap] loading bundle failed: %@", error);
+        FNAppendLaunchLog(appBundle.bundlePath, appError);
         *path = oldPath;
         return appError;
     }
@@ -719,6 +761,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if (!appMain) {
         appError = @"Could not find the main entry point";
         NSLog(@"[LCBootstrap] %@", appError);
+        FNAppendLaunchLog(appBundle.bundlePath, appError);
         *path = oldPath;
         return appError;
     }

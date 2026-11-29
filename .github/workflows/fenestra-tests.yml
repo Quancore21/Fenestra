@@ -45,15 +45,15 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build a tiny arm64 macOS app and convert it
+      - name: Build tiny arm64 macOS apps and convert them
         run: |
           set -euo pipefail
           TMP="$RUNNER_TEMP/fenestra-converter"
-          bash Fenestra/Tests/make_test_app.sh "$TMP/Test.app"
+          bash Fenestra/Tests/make_test_app.sh "$TMP/apps"
           xcrun clang -fobjc-arc -framework Foundation \
             -I LiveContainerSwiftUI/Fenestra \
             LiveContainerSwiftUI/Fenestra/FNMacAppConverter.m \
             LiveContainerSwiftUI/Fenestra/FNMachO.c \
             Fenestra/Tests/test_converter.m \
             -o "$TMP/test_converter"
-          "$TMP/test_converter" "$TMP/Test.app" "$TMP/Payload"
+          "$TMP/test_converter" "$TMP/apps/Test.app" "$TMP/apps/TestBlocked.app" "$TMP/Payload"

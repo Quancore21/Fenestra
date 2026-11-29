@@ -52,6 +52,19 @@ extern NSErrorDomain const FNMacAppConverterErrorDomain;
 /// Parse FNCompatibilityReport.json of a previously converted bundle (nil if absent).
 + (nullable NSDictionary *)compatibilityReportForBundleAtPath:(NSString *)bundlePath;
 
+/// Simulate what dyld will do when loading a converted bundle: every mandatory
+/// dependency of every Mach-O must resolve (file in the bundle or a system
+/// library available through the dyld shared cache), and imports bound to
+/// in-bundle libraries must exist there (best-effort, symtab-based).
+/// `skipPaths` are bundle-relative paths of trusted binaries (the Fenestra shims).
+/// Returns the list of blocking problems; empty when the bundle looks loadable.
++ (NSArray<NSString *> *)preflightProblemsForBundleAtPath:(NSString *)bundlePath
+                                                skipPaths:(nullable NSSet<NSString *> *)skipPaths;
+
+/// Convenience wrapper: nil when the bundle passes the preflight, otherwise a
+/// joined dyld-style problem report.
++ (nullable NSString *)preflightBundleAtPath:(NSString *)bundlePath;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -72,10 +72,34 @@ struct LCAppSettingsView: View {
                     HStack {
                         Text("Likely runnable")
                         Spacer()
+                        // Computed from real data: preflight passed and no
+                        // optional (weak) dependency is missing.  It is still
+                        // not a substitute for a device test.
                         let runnable = summary["likelyRunnable"] as? Bool ?? false
                         Label(runnable ? "Yes" : "Needs testing",
                               systemImage: runnable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .foregroundColor(runnable ? .green : .orange)
+                    }
+                    if let blocking = summary["blockingProblems"] as? [String], !blocking.isEmpty {
+                        NavigationLink {
+                            List(blocking, id: \.self) { Text($0)
+                                    .font(.footnote)
+                                    .textSelection(.enabled) }
+                                .navigationTitle("Blocking problems")
+                        } label: {
+                            HStack {
+                                Text("Blocking problems")
+                                Spacer()
+                                Text("\(blocking.count)").foregroundColor(.red)
+                            }
+                        }
+                    } else {
+                        HStack {
+                            Text("Preflight")
+                            Spacer()
+                            Label("Passed", systemImage: "checkmark.seal.fill")
+                                .foregroundColor(.green)
+                        }
                     }
                     if let unresolved = summary["unresolvedDependencies"] as? [String],
                        !unresolved.isEmpty {
@@ -87,6 +111,26 @@ struct LCAppSettingsView: View {
                                 Text("Unresolved dependencies")
                                 Spacer()
                                 Text("\(unresolved.count)").foregroundColor(.gray)
+                            }
+                        }
+                    }
+                    if let launchLog = try? String(contentsOfFile: URL(fileURLWithPath: appInfo.bundlePath())
+                            .appendingPathComponent("FNLaunchLog.txt").path, encoding: .utf8),
+                       !launchLog.isEmpty {
+                        NavigationLink {
+                            ScrollView {
+                                Text(launchLog)
+                                    .font(.footnote.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding()
+                            }
+                            .navigationTitle("Launch log")
+                        } label: {
+                            HStack {
+                                Text("Launch log")
+                                Spacer()
+                                Text("FNLaunchLog.txt").foregroundColor(.gray)
                             }
                         }
                     }

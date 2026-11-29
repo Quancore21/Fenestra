@@ -1,0 +1,25 @@
+# Fenestra verification log
+
+Every claim about Fenestra behaviour must be backed by a line in this log:
+what was verified, where (host / CI / simulator / device), and when.
+"Green CI" is never recorded as "works on device".
+
+Test device: iPhone18,3, iOS 27.2.1 (JIT-less mode only since iOS 26).
+
+| What | Scope | Where | Result | When |
+|---|---|---|---|---|
+| FNMachO: paths, analyze+patch, rewrites, fat, chained fixups, bad inputs (10 groups) | unit tests | host (Windows, llvm-mingw clang 23.1.6) | pass | 2026-11-29 |
+| FNMachO host tests re-run after converter v3 changes | unit tests | host (Windows) | pass | 2026-11-29 |
+| FNMachO host tests | unit tests | CI, Linux runner | pass | 2026-11-29 |
+| AppKit shim compiles for iOS arm64 | build only | CI, macOS runner | pass | 2026-11-29 |
+| FNMacAppConverter v2: synthetic arm64 `Test.app` converted end to end (hybrid layout, report) | integration, conversion only | CI, macOS runner | pass | 2026-11-29 |
+| Full app build: `LiveContainer.ipa`, `LiveContainer+SideStore.ipa`, nightly release | build only | CI, macOS runner | pass | 2026-11-29 |
+| Import of a `.zip` with a `.app` + conversion | behaviour | device (iPhone18,3, iOS 27.2.1) | works (Baldi's Basics Plus converts; report shown) | 2026-11-29 |
+| Launch of a converted macOS app reaching `main()` and drawing | behaviour | device | **fails** — Baldi's Basics Plus: EXC_BAD_ACCESS at PC=0 (NULL-symbol call from weak-linked missing dep); fixed by the blocking/preflight work, fix not yet re-tested on device | 2026-11-29 |
+| Preflight refusal with a clear error instead of SIGKILL | behaviour | device | not tested yet | — |
+| `dlopen_preflight` system-library detection on device | behaviour | device | not tested yet (expected: false "unresolved" list shrinks to genuinely missing libs) | — |
+| Launch-failure journal `FNLaunchLog.txt` readable in the app settings | behaviour | device | not tested yet | — |
+| Unity-style layout (`Contents/MacOS` exe + `Contents/Frameworks/UnityPlayer.dylib` referenced via `@executable_path/../Frameworks`) | integration, conversion + preflight | CI (planned) / device (not tested) | pending CI | — |
+| Blocking app (strong dep missing from bundle): preflight reports it, no weak-link | integration | CI (planned) | pending CI | — |
+| Cocoa + Metal reference test app shows a window on device (M1) | behaviour | device | not started | — |
+| SDL2 game runs and is controllable (M2) | behaviour | device | not started | — |
