@@ -57,9 +57,12 @@ extern NSErrorDomain const FNMacAppConverterErrorDomain;
 /// library available through the dyld shared cache), and imports bound to
 /// in-bundle libraries must exist there (best-effort, symtab-based).
 /// `skipPaths` are bundle-relative paths of trusted binaries (the Fenestra shims).
+/// `symbolGaps` (optional) receives the full <file> -> <library> -> [missing
+/// symbols] map for the report UI.
 /// Returns the list of blocking problems; empty when the bundle looks loadable.
 + (NSArray<NSString *> *)preflightProblemsForBundleAtPath:(NSString *)bundlePath
-                                                skipPaths:(nullable NSSet<NSString *> *)skipPaths;
+                                                skipPaths:(nullable NSSet<NSString *> *)skipPaths
+                                               symbolGaps:(nullable NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *> *)symbolGaps;
 
 /// Convenience wrapper: nil when the bundle passes the preflight, otherwise a
 /// joined dyld-style problem report.

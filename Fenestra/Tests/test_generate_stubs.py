@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Unit test for generate_stubs.py's .tbd parser (host, no SDK needed).
+
+The macOS SDK's tbd files wrap their symbol lists across lines; a
+line-oriented parse loses most of a framework's symbols (the bug that made
+dyld report _kTISNotifySelectedKeyboardInputSourceChanged as missing from
+the generated Carbon shim).  This test feeds synthetic tbd files in both
+v3 (nested under "exports:" with repeated "- archs:" blocks) and v4 (flat)
+layouts and checks that every symbol is collected.
+"""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "Shims"))
+import generate_stubs as gs  # noqa: E402
+
+failures = 0
+
+
+def check(cond, msg):
+    global failures
+    if not cond:
+        print(f"FAIL: {msg}")
+        failures += 1
+
+
+V3_TBD = """\
+--- !tapi-tbd-v3
+archs:           [ x86_64 ]
+platform:        macos
+install-name:    /System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox
+exports:
+  - archs:           [ x86_64 ]
+    symbols:         [ _kTISNotifySelectedKeyboardInputSourceChanged,
+                       _kTISNotifyEnabledKeyboardInputSourcesChanged,
+                       _TISSetInputMethodKeyboardEventPattern,
+                       _SomeVeryLongSymbolNameThatContinuesOnTheNextLine1234567890,
+                       _AnotherWrappedSymbol ]
+    weak-symbols:    [ _AWeakConstant ]
+  - archs:           [ i386 ]
+    symbols:         [ _OnlyOnOldArchs ]
+objc-classes:    []
+"""
+
+V4_TBD = """\
+--- !tapi-tbd-v4
+archs:           [ x86_64 ]
+platform:        macos
+install-name:    /System/Library/Frameworks/AppKit.framework/AppKit
+exports:
+  - archs:           [ x86_64 ]
+    symbols:         [ _NSAppKitVersionNumber, _NSWindowWillCloseNotification,
+                       _NSColorListName ]
+    objc-classes:    [ NSApplication, NSWindow ]
+    weak-symbols:    [ _AWeakFunction ]
+"""
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        p3 = os.path.join(tmp, "v3.tbd")
+        with open(p3, "w") as f:
+            f.write(V3_TBD)
+        symbols, classes = set(), set()
+        gs.parse_tbd(p3, symbols, classes)
+        expected3 = {
+            "_kTISNotifySelectedKeyboardInputSourceChanged",
+            "_kTISNotifyEnabledKeyboardInputSourcesChanged",
+            "_TISSetInputMethodKeyboardEventPattern",
+            "_SomeVeryLongSymbolNameThatContinuesOnTheNextLine1234567890",
+            "_AnotherWrappedSymbol",
+            "_AWeakConstant",
+            "_OnlyOnOldArchs",
+        }
+        check(symbols == expected3,
+              f"v3 tbd: all wrapped-list symbols collected (got {len(symbols)}, "
+              f"missing {sorted(expected3 - symbols)})")
+
+        p4 = os.path.join(tmp, "v4.tbd")
+        with open(p4, "w") as f:
+            f.write(V4_TBD)
+        symbols4, classes4 = set(), set()
+        gs.parse_tbd(p4, symbols4, classes4)
+        check(symbols4 == {"_NSAppKitVersionNumber", "_NSWindowWillCloseNotification",
+                           "_NSColorListName", "_AWeakFunction"},
+              f"v4 tbd: symbols collected (got {sorted(symbols4)})")
+        check(classes4 == {"NSApplication", "NSWindow"},
+              f"v4 tbd: classes collected (got {sorted(classes4)})")
+
+        # Classification: k* and suffix constants are data; functions are not.
+        check(gs.is_data_symbol("kTISNotifySelectedKeyboardInputSourceChanged"),
+              "k* symbol classified as data")
+        check(gs.is_data_symbol("NSWindowWillCloseNotification"),
+              "*Notification classified as data")
+        check(gs.is_data_symbol("NSAppKitVersionNumber"),
+              "*VersionNumber classified as data")
+        check(not gs.is_data_symbol("NSApplicationMain"),
+              "function not classified as data")
+
+        # Emission compiles to the expected shapes.
+        src = gs.emit_source("Test", {"_kTISNotifySelectedKeyboardInputSourceChanged",
+                                      "_NSApplicationMain"}, {"Foo"})
+        check('CFStringRef const kTISNotifySelectedKeyboardInputSourceChanged = CFSTR(' in src,
+              "k* constant emitted as a real CFStringRef")
+        check("long NSApplicationMain(void)" in src and "weak" in src,
+              "function emitted as a weak logging stub")
+        check("@interface Foo : NSObject @end" in src, "class emitted")
+
+    if failures == 0:
+        print("generate_stubs parser test passed")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

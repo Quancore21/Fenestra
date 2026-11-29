@@ -16,8 +16,8 @@ entitlements, app groups, signing, `.ipa`/`.tipa` installation) is not renamed.
 | Portable ABI structs | `LiveContainerSwiftUI/Fenestra/FNCompat.h` | Mach-O/Darwin constants without the macOS SDK |
 | Bundle converter | `LiveContainerSwiftUI/Fenestra/FNMacAppConverter.m/.h` | hybrid layout, symlink-preserving copy, shims, replacements, Info.plist, report |
 | Launch preflight | `FNMacAppConverter.m` + `LiveContainer/LCBootstrap.m` | blocking-problem report before launch, `dlopen_preflight` in the bootstrap, `FNLaunchLog.txt` journal |
-| AppKit shim | `Fenestra/Shims/AppKit.m` | NSApplication/NSWindow/NSView over UIKit, launch via UIApplicationMain |
-| Stub frameworks | `Fenestra/Shims/generate_stubs.py` + `build.sh` | Carbon/SecurityFoundation/OpenGL/Quartz generated in CI from macOS SDK `.tbd` files: every symbol logs `unimplemented` and returns 0; AudioUnit redirects to AudioToolbox |
+| AppKit shim | `Fenestra/Shims/AppKit.m` + generated stubs | NSApplication/NSWindow/NSView over UIKit merged with .tbd-generated stubs for every AppKit symbol (weak, real code wins the link) |
+| Stub frameworks | `Fenestra/Shims/generate_stubs.py` + `build.sh` | Carbon/SecurityFoundation/OpenGL/Quartz generated in CI from macOS SDK `.tbd` files (multi-line-list parser): `k*`/`*Notification` constants are real CFStrings, functions are weak log-and-return-0 stubs logging to `FNUnimplementedLog.txt`; per-symbol coverage gaps are reported at conversion time in `symbolGaps` |
 | `.zip` import | `LiveContainerSwiftUI/Views/AppList/LCAppListView.swift` | fresh extraction directory, converter hook when there is no `Payload/` |
 | Diagnostics | `LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift` | shows `FNCompatibilityReport.json`, blocking problems and the launch log |
 | Tests | `Fenestra/Tests/test_macho.c` | synthetic Mach-O files, no Apple SDK required |

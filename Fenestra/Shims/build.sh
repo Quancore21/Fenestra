@@ -7,15 +7,15 @@ OUT="${1:?output dir}"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 mkdir -p "$OUT"
 
-build_fw () {   # name  source  [extra linker flags...]
-  local NAME="$1" SRC="$2"; shift 2
+build_fw () {   # name  [source files...]  [extra linker flags...]
+  local NAME="$1"; shift
   local FW="$OUT/$NAME.framework"
   rm -rf "$FW"; mkdir -p "$FW"
   xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
       -fobjc-arc -fmodules -dynamiclib -O2 \
       -install_name "@rpath/$NAME.framework/$NAME" \
       -framework Foundation -framework UIKit -framework QuartzCore \
-      "$@" "$SRC" -o "$FW/$NAME"
+      "$@" -o "$FW/$NAME"
   cat > "$FW/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -31,20 +31,26 @@ build_fw () {   # name  source  [extra linker flags...]
 PLIST
 }
 
-# AppKit re-exports Foundation so that binaries that only link Cocoa still resolve NS* symbols.
-build_fw AppKit "$HERE/AppKit.m" -Xlinker -reexport_framework -Xlinker Foundation
-
-# Stub frameworks generated from the macOS SDK .tbd files (Carbon with all
-# sub-frameworks, SecurityFoundation, OpenGL, Quartz).  Every exported symbol
-# becomes a "log + return 0" stub or an empty ObjC class, so apps that link
-# macOS-only frameworks (Unity and friends) load instead of aborting with
-# "Library not loaded"; unimplemented symbols are logged at use time.
-# There is no compiler on the device - shims are built once, here.
+# Stub frameworks generated from the macOS SDK .tbd files.  Every exported
+# symbol of the framework (including all sub-frameworks of an umbrella like
+# Carbon) becomes a "log + return 0" stub, a real constant string, or an
+# empty ObjC class, so apps that link macOS-only frameworks (Unity and
+# friends) load instead of aborting with "Library not loaded"/"Symbol not
+# found"; unimplemented symbols are logged at use time (stderr and
+# FNUnimplementedLog.txt in the app bundle).  There is no compiler on the
+# device - shims are built once, here.
 STUB_SRC="$(mktemp -d)"
 trap 'rm -rf "$STUB_SRC"' EXIT
-python3 "$HERE/generate_stubs.py" "$STUB_SRC"
+python3 "$HERE/generate_stubs.py" "$STUB_SRC" --appkit-source "$HERE/AppKit.m"
 for NAME in Carbon SecurityFoundation OpenGL Quartz; do
   build_fw "$NAME" "$STUB_SRC/$NAME.m" -Xlinker -reexport_framework -Xlinker Foundation
 done
+
+# AppKit: the hand-written shim merged with the generated symbol stubs.
+# The stubs are emitted weak, so the real NSApplication/NSWindow/... code
+# above wins the link; classes already defined in AppKit.m are excluded by
+# the generator (duplicate class symbols are a link error).
+build_fw AppKit "$HERE/AppKit.m" "$STUB_SRC/AppKitStubs.m" \
+    -Xlinker -reexport_framework -Xlinker Foundation
 
 echo "built shims in $OUT"

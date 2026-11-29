@@ -860,8 +860,11 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
 /// bound to in-bundle libraries must exist there (best-effort, symtab-based).
 /// Binaries in `skipPaths` (the Fenestra shims) are trusted.
 /// Returns the list of blocking problems; empty when the bundle looks loadable.
+/// When `symbolGaps` is given it receives <file> -> <library> -> [missing
+/// symbol names] (the full, uncapped list for the report UI).
 + (NSArray<NSString *> *)preflightProblemsForBundleAtPath:(NSString *)bundlePath
-                                                skipPaths:(NSSet<NSString *> *)skipPaths {
+                                                skipPaths:(NSSet<NSString *> *)skipPaths
+                                               symbolGaps:(NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *> *)symbolGaps {
     bundlePath = FNCanonicalPath(bundlePath);
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSString *> *problems = [NSMutableArray array];
@@ -949,8 +952,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
             // System libraries are skipped: their re-export stubs do not carry
             // the real symbols in a symbol table, and dyld itself validates
             // strong binds at load time anyway.
-            if (m.importsFromChainedFixups && m.importsAvailable &&
-                [target hasPrefix:bundlePath]) {
+            if (m.importsAvailable && [target hasPrefix:bundlePath]) {
                 NSSet<NSString *> *exports = exportCache[target];
                 if (!exports) {
                     exports = FNExportSetOfBinary(target);
@@ -971,15 +973,26 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
                                                depResolved, sizeof(depResolved))) {
                             continue;
                         }
-                        NSString *depAbs = [[NSString stringWithUTF8String:depResolved]
-                            stringByStandardizingPath];
+                        NSString *depAbs = FNCanonicalPath(
+                            [NSString stringWithUTF8String:depResolved]);
                         if (![depAbs isEqualToString:target]) continue;
                         NSString *sym = [NSString stringWithUTF8String:imp->name];
                         if (!FNSetHasSymbolFlexible(exports, sym)) {
-                            if (problems.count < 12) {
-                                [problems addObject:[NSString stringWithFormat:
-                                    @"dyld: Symbol not found: %@\n  Referenced from: %@\n  Expected in: %@",
-                                    sym, rel, [target substringFromIndex:bundlePath.length + 1]]];
+                            NSString *problem = [NSString stringWithFormat:
+                                @"dyld: Symbol not found: %@\n  Referenced from: %@\n  Expected in: %@",
+                                sym, rel, [target substringFromIndex:bundlePath.length + 1]];
+                            if (problems.count < 12 && ![problems containsObject:problem]) {
+                                [problems addObject:problem];
+                            }
+                            if (symbolGaps) {
+                                NSString *libRel =
+                                    [target substringFromIndex:bundlePath.length + 1];
+                                if (!symbolGaps[rel]) symbolGaps[rel] = [NSMutableDictionary dictionary];
+                                if (!symbolGaps[rel][libRel]) symbolGaps[rel][libRel] = [NSMutableArray array];
+                                NSMutableArray<NSString *> *list = symbolGaps[rel][libRel];
+                                if (list.count < 500 && ![list containsObject:sym]) {
+                                    [list addObject:sym];
+                                }
                             }
                         }
                     }
@@ -996,7 +1009,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
 /// Convenience: nil when the bundle passes the preflight, otherwise a joined
 /// dyld-style problem report (also written to the compatibility report).
 + (NSString *)preflightBundleAtPath:(NSString *)bundlePath {
-    NSArray *problems = [self preflightProblemsForBundleAtPath:bundlePath skipPaths:nil];
+    NSArray *problems = [self preflightProblemsForBundleAtPath:bundlePath skipPaths:nil symbolGaps:nil];
     return problems.count ? [problems componentsJoinedByString:@"\n"] : nil;
 }
 
@@ -1235,10 +1248,30 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
             [skipPaths addObject:[f substringFromIndex:dest.length + 1]];
         }
     }
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *> *symbolGaps =
+        [NSMutableDictionary dictionary];
     NSArray<NSString *> *preflightProblems =
-        [self preflightProblemsForBundleAtPath:dest skipPaths:skipPaths];
+        [self preflightProblemsForBundleAtPath:dest skipPaths:skipPaths symbolGaps:symbolGaps];
     for (NSString *p in preflightProblems) [blockingAll addObject:p];
     BOOL preflightOK = (blockingAll.count == 0);
+
+    // Full per-library list of missing symbols (uncapped apart from a
+    // generous safety cap), for the report UI: dyld only names the first one
+    // per launch, and "fix one, relaunch, see the next" would take forever.
+    NSUInteger totalMissingSymbols = 0;
+    NSMutableArray<NSDictionary *> *symbolGapEntries = [NSMutableArray array];
+    for (NSString *fileRel in symbolGaps) {
+        for (NSString *libRel in symbolGaps[fileRel]) {
+            NSArray<NSString *> *syms = symbolGaps[fileRel][libRel];
+            totalMissingSymbols += syms.count;
+            [symbolGapEntries addObject:@{
+                @"file": fileRel,
+                @"library": libRel,
+                @"count": @(syms.count),
+                @"symbols": syms,
+            }];
+        }
+    }
 
     // 8. iOS-ified Info.plist at the bundle root.  Contents/Info.plist stays original.
     NSMutableDictionary *info = [srcInfo mutableCopy];
@@ -1297,13 +1330,13 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
     iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
     NSString *convertedAt = [iso stringFromDate:NSDate.date];
     NSDictionary *report = @{
-        @"formatVersion": @2,
+        @"formatVersion": @3,
         @"convertedAt": convertedAt,
         @"source": macApp.lastPathComponent,
         @"executable": exeName,
         @"summary": @{
             @"canLaunch": @(preflightOK),
-            @"likelyRunnable": @(preflightOK && unresolvedSet.count == 0),
+            @"likelyRunnable": @(preflightOK && unresolvedSet.count == 0 && totalMissingSymbols == 0),
             @"preflightPassed": @(preflightOK),
             @"binariesPatched": @(patchedCount),
             @"intelOnlyBinaries": intelOnly,
@@ -1312,11 +1345,13 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
             @"unresolvedDependencies": unresolvedSet.allObjects,
             @"blockingProblemCount": @(blockingAll.count),
             @"blockingProblems": blockingAll,
+            @"missingSymbolCount": @(totalMissingSymbols),
             @"shimsInstalled": shimsInstalled,
             @"replacements": replacementNotes,
             @"notes": notes,
             @"text": summaryText,
         },
+        @"symbolGaps": symbolGapEntries,
         @"binaries": binaries,
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:report
@@ -1369,7 +1404,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
     }
 
     NSArray<NSString *> *problems =
-        [self preflightProblemsForBundleAtPath:bundlePath skipPaths:skipPaths];
+        [self preflightProblemsForBundleAtPath:bundlePath skipPaths:skipPaths symbolGaps:nil];
 
     // Merge with the blocking problems recorded at conversion time (they stay
     // - a problem at conversion time does not disappear because the file

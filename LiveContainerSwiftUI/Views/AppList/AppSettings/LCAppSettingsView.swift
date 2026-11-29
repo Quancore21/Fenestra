@@ -93,6 +93,16 @@ struct LCAppSettingsView: View {
                                 Text("\(blocking.count)").foregroundColor(.red)
                             }
                         }
+                    } else if let missing = summary["missingSymbolCount"] as? Int, missing > 0 {
+                        NavigationLink {
+                            FenestraSymbolGapsView(report: report)
+                        } label: {
+                            HStack {
+                                Text("Missing symbols")
+                                Spacer()
+                                Text("\(missing)").foregroundColor(.orange)
+                            }
+                        }
                     } else {
                         HStack {
                             Text("Preflight")
@@ -159,7 +169,7 @@ struct LCAppSettingsView: View {
                             }
                         }
                     }
-                } header: {
+                 } header: {
                     Text("Fenestra compatibility")
                 }
             }
@@ -1007,5 +1017,58 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
         }
         appInfo.containers = model.uiContainers;
 
+    }
+}
+
+/// Fenestra: the full list of macOS symbols an app imports from its in-bundle
+/// libraries that the shim/Replacement libraries do not export (from
+/// FNCompatibilityReport.json, "symbolGaps").  dyld only names the first
+/// missing symbol per launch; this shows all of them at once, per library.
+struct FenestraSymbolGapsView: View {
+    let report: [String: Any]
+
+    private struct Gap {
+        let file: String
+        let library: String
+        let symbols: [String]
+    }
+
+    private var gaps: [Gap] {
+        guard let entries = report["symbolGaps"] as? [[String: Any]] else { return [] }
+        return entries.compactMap { e in
+            guard let lib = e["library"] as? String,
+                  let syms = e["symbols"] as? [String] else { return nil }
+            return Gap(file: e["file"] as? String ?? "", library: lib, symbols: syms)
+        }
+    }
+
+    var body: some View {
+        List {
+            ForEach(gaps, id: \.library) { gap in
+                Section {
+                    ForEach(gap.symbols, id: \.self) { sym in
+                        Text(sym)
+                            .font(.footnote.monospaced())
+                            .textSelection(.enabled)
+                    }
+                } header: {
+                    HStack {
+                        Text("\(gap.file) → \(gap.library)")
+                        Spacer()
+                        Text("\(gap.symbols.count)").foregroundColor(.orange)
+                    }
+                }
+            }
+            Section {
+                Button("Copy all") {
+                    let text = gaps.map { gap in
+                        "\(gap.file) -> \(gap.library):\n" +
+                            gap.symbols.map { "  " + $0 }.joined(separator: "\n")
+                    }.joined(separator: "\n\n")
+                    UIPasteboard.general.string = text
+                }
+            }
+        }
+        .navigationTitle("Missing symbols")
     }
 }

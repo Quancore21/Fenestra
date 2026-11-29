@@ -159,6 +159,11 @@ static void testGoodApp(NSString *source, NSString *payload) {
           "no blocking problems for the good app");
     check([summary[@"canLaunch"] boolValue], "preflight passes for the good app");
     check([summary[@"likelyRunnable"] boolValue], "good app is likely runnable");
+    check([summary[@"missingSymbolCount"] intValue] == 0,
+          "no missing symbols for the good app");
+    NSArray *symbolGaps = report[@"symbolGaps"];
+    check([symbolGaps isKindOfClass:NSArray.class] && symbolGaps.count == 0,
+          "symbolGaps is empty for the good app");
 
     // The preflight API itself agrees.
     check([FNMacAppConverter preflightBundleAtPath:dest] == nil,

@@ -23,7 +23,10 @@ Test device: iPhone18,3, iOS 27.2.1 (JIT-less mode only since iOS 26).
 | Blocking app (strong dep missing from bundle): preflight reports it, no weak-link | integration | CI | pass (run 46276241455, commit e1cdad0: canLaunch=NO, blocking problems name IsMissing) | 2026-11-29 |
 | Bundle-escape guard: no rewritten dependency contains /var/, /tmp/, FenestraImport or '..' | integration | CI | pass (run 46289897111, commit 181d8db: integration + testCanonicalPath symlink-equivalence) / device: not tested yet (the absolute-path class from the Baldi logs is what this guards) | 2026-11-29 |
 | Stale absolute dependency from an earlier import heals into the bundle (re-conversion) | integration | CI (planned: needs a fixture binary with a stale load command) | pending | — |
-| Stub frameworks (Carbon/SecurityFoundation/OpenGL/Quartz) build for iOS arm64 from macOS .tbd | build only | CI (planned, shim-build job) | pending CI | — |
+| Stub frameworks (Carbon/SecurityFoundation/OpenGL/Quartz) build for iOS arm64 from macOS .tbd | build only | CI | pass (run 46289897121, commit 181d8db: all 5 frameworks in the ipa) | 2026-11-29 |
+| .tbd parser collects multi-line (wrapped) symbol lists, v3 and v4 layouts | unit (host, no SDK) | CI + local | pass (Fenestra/Tests/test_generate_stubs.py) | 2026-11-29 |
+| Symbol-coverage gap report: full per-library missing-symbol list at conversion time | integration | CI (planned) / device (planned: next Baldi run shows 'Missing symbols' row) | pending CI | — |
+| Generated stubs include `_kTISNotifySelectedKeyboardInputSourceChanged` (HIToolbox via Carbon) | build only | CI (planned: shim-build job finds it in the generated source) | pending CI | — |
 | AudioUnit → AudioToolbox redirect resolves UnityPlayer.dylib's audio deps | behaviour | device | not tested yet | — |
 | Cocoa + Metal reference test app shows a window on device (M1) | behaviour | device | not started | — |
 | SDL2 game runs and is controllable (M2) | behaviour | device | not started | — |

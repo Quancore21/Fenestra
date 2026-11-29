@@ -49,6 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           TMP="$RUNNER_TEMP/fenestra-converter"
+          python3 Fenestra/Tests/test_generate_stubs.py
           bash Fenestra/Tests/make_test_app.sh "$TMP/apps"
           xcrun clang -fobjc-arc -framework Foundation \
             -I LiveContainerSwiftUI/Fenestra \
