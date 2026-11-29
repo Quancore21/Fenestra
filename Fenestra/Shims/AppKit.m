@@ -12,6 +12,8 @@
 
 #pragma mark - Constants / notifications
 
+NSNotificationName const NSApplicationWillFinishLaunchingNotification = @"NSApplicationWillFinishLaunchingNotification";
+NSNotificationName const NSApplicationDidFinishLaunchingNotification  = @"NSApplicationDidFinishLaunchingNotification";
 NSNotificationName const NSApplicationWillTerminateNotification       = @"NSApplicationWillTerminateNotification";
 NSNotificationName const NSWindowDidResizeNotification                = @"NSWindowDidResizeNotification";
 
