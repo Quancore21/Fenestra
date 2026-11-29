@@ -2,20 +2,609 @@
 //  FNMacAppConverter.m
 //  Fenestra
 //
+//  See FNMacAppConverter.h for the bundle layout this produces.
+//
 #import "FNMacAppConverter.h"
 #import "FNMachO.h"
-#import "../../LiveContainer/LCMachOUtils.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 NSErrorDomain const FNMacAppConverterErrorDomain = @"FenestraConverter";
+
+// Error codes.
+#define FN_ERR_PLIST        1
+#define FN_ERR_COPY         2
+#define FN_ERR_PATCH        3
+#define FN_ERR_NO_ARM64     4
+#define FN_ERR_INFO_WRITE   5
+#define FN_ERR_NO_BUNDLE    6
+#define FN_ERR_REPORT       7
+
+// The LC_RPATH set added to every patched binary so that dependencies rewritten
+// to "@rpath/<framework-relative>" resolve no matter which binary loads them.
+// Both layouts are covered: the root executable (iOS-visible) and the preserved
+// Contents/MacOS executable, plus helper tools one level deeper.
+static const char *const kFNStandardRPaths[] = {
+    "@executable_path/Frameworks",
+    "@executable_path/../Frameworks",
+    "@executable_path/../../Frameworks",
+    "@executable_path",
+    "@executable_path/../..",
+};
+#define kFNStandardRPathCount (sizeof(kFNStandardRPaths) / sizeof(kFNStandardRPaths[0]))
 
 static NSError *FNError(NSInteger code, NSString *msg) {
     return [NSError errorWithDomain:FNMacAppConverterErrorDomain code:code
                            userInfo:@{NSLocalizedDescriptionKey: msg}];
 }
 
-@implementation FNMacAppConverter
+static NSString *FNErrString(FNError e) {
+    return [NSString stringWithUTF8String:FNErrorString(e)];
+}
 
-#pragma mark - Detection
+// ---------------------------------------------------------------------------
+// Small C helpers
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    FNRewrite *items;
+    size_t count;
+    size_t capacity;
+} FNRewriteList;
+
+static void FNRewriteListAdd(FNRewriteList *list, const char *from, const char *to, bool weak) {
+    if (list->count == list->capacity) {
+        size_t cap = list->capacity ? list->capacity * 2 : 16;
+        FNRewrite *grown = (FNRewrite *)realloc(list->items, cap * sizeof(FNRewrite));
+        if (!grown) return;
+        list->items = grown;
+        list->capacity = cap;
+    }
+    FNRewrite *r = &list->items[list->count];
+    memset(r, 0, sizeof(*r));
+    snprintf(r->from, sizeof(r->from), "%s", from);
+    snprintf(r->to, sizeof(r->to), "%s", to);
+    r->weak = weak;
+    list->count++;
+}
+
+static void FNRewriteListFree(FNRewriteList *list) {
+    free(list->items);
+    list->items = NULL;
+    list->count = list->capacity = 0;
+}
+
+static BOOL FNIsMachOFile(NSString *path) {
+    FILE *f = fopen(path.fileSystemRepresentation, "rb");
+    if (!f) return NO;
+    uint8_t magic[4] = {0};
+    size_t n = fread(magic, 1, 4, f);
+    fclose(f);
+    if (n != 4) return NO;
+    uint32_t le = (uint32_t)magic[0] | ((uint32_t)magic[1] << 8) |
+                  ((uint32_t)magic[2] << 16) | ((uint32_t)magic[3] << 24);
+    return le == FN_MH_MAGIC_64 || le == FN_MH_CIGAM_64 ||
+           le == FN_FAT_CIGAM || le == FN_FAT_MAGIC ||
+           le == FN_FAT_CIGAM_64 || le == FN_FAT_MAGIC_64;
+}
+
+// True for both "Foo.framework/Foo" and "Foo.framework/Versions/A/Foo".
+static BOOL FNIsFrameworkBinaryPath(NSString *path) {
+    return [path rangeOfString:@".framework/"].location != NSNotFound;
+}
+
+// "…/Foo.framework/Versions/A/Foo" -> "Foo" (nil when the path is not inside
+// a framework or the file is not the framework's main binary).
+static NSString *FNFrameworkBinaryName(NSString *path) {
+    NSRange marker = [path rangeOfString:@".framework/"];
+    if (marker.location == NSNotFound) return nil;
+    NSString *before = [path substringToIndex:marker.location];
+    NSString *fwName = before.lastPathComponent;
+    if (fwName.length == 0) return nil;
+    if (![path.lastPathComponent isEqualToString:fwName]) return nil;
+    return fwName;
+}
+
+// ---------------------------------------------------------------------------
+// Layout mapping (original macOS layout <-> converted hybrid layout)
+// ---------------------------------------------------------------------------
+
+// <app>/Contents/Frameworks/... -> <app>/Frameworks/...
+static NSString *FNMapOldLayoutToNew(NSString *appRoot, NSString *path) {
+    NSString *contentsFw = [appRoot stringByAppendingPathComponent:@"Contents/Frameworks"];
+    NSString *prefix = [contentsFw stringByAppendingString:@"/"];
+    if ([path hasPrefix:prefix]) {
+        return [appRoot stringByAppendingPathComponent:[path substringFromIndex:prefix.length]];
+    }
+    return path;
+}
+
+// The directory a binary lived in inside the ORIGINAL macOS layout, so that
+// @loader_path / @executable_path resolve exactly like macOS dyld would have.
+static NSString *FNOldLoaderDir(NSString *appRoot, NSString *fileInNewLayout) {
+    NSString *rel = fileInNewLayout.length > appRoot.length + 1
+        ? [fileInNewLayout substringFromIndex:appRoot.length + 1] : @"";
+    if (![rel hasPrefix:@"Contents/"]) {
+        if ([rel hasPrefix:@"Frameworks/"]) {
+            return [appRoot stringByAppendingPathComponent:
+                [@"Contents/Frameworks/" stringByAppendingPathComponent:
+                     [rel substringFromIndex:@"Frameworks/".length]]];
+        }
+        return [appRoot stringByAppendingPathComponent:@"Contents/MacOS"];
+    }
+    return fileInNewLayout.stringByDeletingLastPathComponent;
+}
+
+// Absolute path inside the app -> "@rpath/<relative-to-app-root>".
+static NSString *FNAppRelativeDyldPath(NSString *appRoot, NSString *absPath) {
+    if (![absPath hasPrefix:appRoot]) return nil;
+    NSString *rel = [absPath substringFromIndex:appRoot.length];
+    while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
+    if (rel.length == 0) return nil;
+    return [@"@rpath/" stringByAppendingString:rel];
+}
+
+// Absolute path inside the app's root Frameworks directory ->
+// "@rpath/<relative-to-Frameworks>" (the conventional embedded-framework form).
+static NSString *FNFrameworksRelativeDyldPath(NSString *appRoot, NSString *absPath) {
+    NSString *fwRoot = [appRoot stringByAppendingPathComponent:@"Frameworks"];
+    NSString *prefix = [fwRoot stringByAppendingString:@"/"];
+    if (![absPath hasPrefix:prefix]) return nil;
+    NSString *rel = [absPath substringFromIndex:prefix.length];
+    if (rel.length == 0) return nil;
+    return [@"@rpath/" stringByAppendingString:rel];
+}
+
+// Relative path from a directory to a file, both absolute and standardized.
+static NSString *FNRelativePath(NSString *fromDir, NSString *toPath) {
+    NSArray<NSString *> *from = fromDir.pathComponents;
+    NSArray<NSString *> *to = toPath.pathComponents;
+    NSUInteger i = 0;
+    while (i < from.count && i < to.count && [from[i] isEqualToString:to[i]]) i++;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSUInteger j = i; j < from.count; j++) [parts addObject:@".."];
+    for (NSUInteger j = i; j < to.count; j++) [parts addObject:to[j]];
+    return [parts componentsJoinedByString:@"/"];
+}
+
+// "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
+//   -> "/System/Library/Frameworks/Foundation.framework/Foundation"
+static NSString *FNFlatFrameworkPath(NSString *path) {
+    NSRange marker = [path rangeOfString:@".framework"];
+    if (marker.location == NSNotFound || marker.location == 0) return path;
+    NSString *fwRoot = [path substringToIndex:marker.location];           // .../Foundation
+    NSString *fwName = fwRoot.lastPathComponent;                          // Foundation
+    if (fwName.length == 0) return path;
+    return [fwRoot stringByAppendingString:
+        [NSString stringWithFormat:@".framework/%@", fwName]];
+}
+
+// Versionless variant of an in-app path: <app>/Frameworks/Foo.framework/Versions/A/Foo
+//   -> <app>/Frameworks/Foo.framework/Foo   (the symlink Foo -> Versions/Current/Foo).
+static NSString *FNVersionlessPath(NSString *path) {
+    NSRange marker = [path rangeOfString:@"/Versions/"];
+    if (marker.location == NSNotFound) return nil;
+    NSString *fwRoot = [path substringToIndex:marker.location];   // .../Foo.framework
+    NSString *fwDir = fwRoot.lastPathComponent;                   // Foo.framework
+    if (![fwDir.pathExtension isEqualToString:@"framework"]) return nil;
+    NSString *rest = [path substringFromIndex:NSMaxRange(marker)]; // "A/Foo"
+    NSRange slash = [rest rangeOfString:@"/"];
+    if (slash.location == NSNotFound) return nil;
+    NSString *tail = [rest substringFromIndex:NSMaxRange(slash)]; // "Foo"
+    // Foo.framework/Foo is a symlink to Versions/Current/Foo, and
+    // Foo.framework/Resources is a symlink to Versions/Current/Resources.
+    return [fwRoot stringByAppendingPathComponent:tail];
+}
+
+static BOOL FNDevicePathExists(NSString *path, NSMutableDictionary<NSString *, NSNumber *> *cache) {
+    NSNumber *cached = cache[path];
+    if (cached) return cached.boolValue;
+    BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:path];
+    cache[path] = @(exists);
+    return exists;
+}
+
+// Last-resort resolution for "@rpath/Foo.framework/..." when the binary's own
+// rpaths point at a build directory that no longer exists: look for the
+// dependency in the app's Frameworks directory (old and new layout).
+static NSString *FNInAppFrameworkFallback(NSString *appRoot, NSString *depStr) {
+    NSString *rel = nil;
+    if ([depStr hasPrefix:@"@rpath/"]) {
+        rel = [depStr substringFromIndex:@"@rpath/".length];
+    } else if ([depStr hasPrefix:@"@loader_path/"]) {
+        rel = [depStr substringFromIndex:@"@loader_path/".length];
+    } else if ([depStr hasPrefix:@"@executable_path/"]) {
+        rel = [depStr substringFromIndex:@"@executable_path/".length];
+    } else {
+        return nil;
+    }
+    if (rel.length == 0) return nil;
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *roots = @[
+        [appRoot stringByAppendingPathComponent:@"Contents/Frameworks"],
+        [appRoot stringByAppendingPathComponent:@"Frameworks"],
+    ];
+    for (NSString *root in roots) {
+        NSString *candidate = [root stringByAppendingPathComponent:rel];
+        if ([fm fileExistsAtPath:candidate]) return candidate;
+        NSString *versionless = FNVersionlessPath(candidate);
+        if (versionless && [fm fileExistsAtPath:versionless]) return versionless;
+    }
+    return nil;
+}
+
+// ---------------------------------------------------------------------------
+// Per-binary patching
+// ---------------------------------------------------------------------------
+
+// Per-binary results.  This must be an Objective-C object rather than a C
+// struct: the project builds with ARC, which forbids strong object references
+// inside structs.
+@interface FNFileOutcome : NSObject
+@property (nonatomic) BOOL analyzed;
+@property (nonatomic) BOOL hasArm64;
+@property (nonatomic) BOOL encrypted;
+@property (nonatomic) BOOL isFat;
+@property (nonatomic) BOOL patched;
+@property (nonatomic) int platformPatched;
+@property (nonatomic) int depsRewritten;
+@property (nonatomic) int weakLinked;
+@property (nonatomic) int rpathsAdded;
+@property (nonatomic) int rpathsRewritten;
+@property (nonatomic) int commandsDropped;
+@property (nonatomic, strong) NSMutableArray<NSString *> *unresolved;   // framework/library names
+@property (nonatomic, strong) NSMutableArray<NSString *> *notes;
+@end
+
+@implementation FNFileOutcome
+- (instancetype)init {
+    if ((self = [super init])) {
+        _unresolved = [NSMutableArray array];
+        _notes = [NSMutableArray array];
+    }
+    return self;
+}
+@end
+
+// Decide where a dependency must point in the converted layout.
+//   *target   receives the rewrite destination (may be NULL: keep the path)
+//   *weakRef  set to YES when the dependency should be weak-linked instead
+// Returns YES when the dependency was handled.
+static BOOL FNPlanDependency(const char *dep,
+                             NSString *fileDirOld, NSString *fileNew, NSString *execDir,
+                             NSString *appRoot, NSString *srcRoot,
+                             const char *const *rpaths, size_t rpathCount,
+                             NSDictionary<NSString *, NSString *> *shimTargets,
+                             NSMutableDictionary<NSString *, NSNumber *> *devCache,
+                             NSMutableArray<NSString *> *unresolvedNames,
+                             NSMutableArray<NSString *> *notes,
+                             NSString * *_Nullable *target, BOOL *weakRef) {
+    *target = nil;
+    *weakRef = NO;
+    if (!dep || !dep[0]) return NO;
+
+    char fwName[FN_MAX_NAME];
+    BOOL isFramework = FNFrameworkNameFromPath(dep, fwName, sizeof(fwName));
+
+    // 1. Shim frameworks (AppKit, Cocoa, ...): point at the Fenestra shim.
+    if (isFramework) {
+        NSString *fw = [NSString stringWithUTF8String:fwName];
+        NSString *shimTarget = shimTargets[fw];
+        if (shimTarget) {
+            *target = shimTarget;
+            return YES;
+        }
+    }
+
+    NSString *depStr = [NSString stringWithUTF8String:dep];
+    if (!depStr) depStr = @"";
+
+    // 2. System libraries: normalize versioned paths, keep what iOS has,
+    //    weak-link what it does not.
+    if ([depStr hasPrefix:@"/System/Library/"] || [depStr hasPrefix:@"/usr/lib/"]) {
+        NSString *flat = isFramework ? FNFlatFrameworkPath(depStr) : depStr;
+        if (FNDevicePathExists(flat, devCache)) {
+            if (![flat isEqualToString:depStr]) *target = flat;
+            return YES;
+        }
+        // Not present on this device: leave the path but make it weak.
+        *weakRef = YES;
+        if (isFramework) {
+            [unresolvedNames addObject:[NSString stringWithUTF8String:fwName]];
+        } else {
+            char base[FN_MAX_NAME];
+            FNBasename(dep, base, sizeof(base));
+            [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+        }
+        return YES;
+    }
+
+    // 3. Paths into the app: resolve in the original layout, map, verify.
+    NSString *abs = nil;
+    if (dep[0] == '@') {
+        char resolved[FN_MAX_PATH];
+        if (FNResolveDyldPath(dep, fileDirOld.fileSystemRepresentation,
+                               execDir.fileSystemRepresentation,
+                               rpaths, rpathCount, resolved, sizeof(resolved))) {
+            abs = [NSString stringWithUTF8String:resolved];
+        }
+        if (!abs || ![abs hasPrefix:appRoot]) {
+            NSString *fallback = FNInAppFrameworkFallback(appRoot, depStr);
+            if (fallback) abs = fallback;
+        }
+        if (!abs) {
+            // Unresolvable @rpath: dyld may still find it at runtime via the
+            // standard rpaths we add; keep the path as-is.
+            return YES;
+        }
+    } else {
+        // Absolute path: usually the build machine's path or the src bundle.
+        NSRange marker = [depStr rangeOfString:@"/Contents/"];
+        if (srcRoot.length && [depStr hasPrefix:srcRoot]) {
+            abs = [appRoot stringByAppendingPathComponent:[depStr substringFromIndex:srcRoot.length]];
+        } else if (marker.location != NSNotFound) {
+            abs = [appRoot stringByAppendingPathComponent:
+                [depStr substringFromIndex:marker.location + 1]];   // "Contents/..."
+        } else {
+            abs = depStr;
+        }
+    }
+
+    NSString *mapped = FNMapOldLayoutToNew(appRoot, abs);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:mapped]) {
+        NSString *versionless = FNVersionlessPath(mapped);
+        if (versionless && [fm fileExistsAtPath:versionless]) mapped = versionless;
+    }
+    NSString *rel = FNFrameworksRelativeDyldPath(appRoot, mapped);
+    if (!rel) {
+        NSString *fromLoader = FNRelativePath(fileNew.stringByDeletingLastPathComponent, mapped);
+        if (fromLoader.length) {
+            rel = [@"@loader_path/" stringByAppendingString:fromLoader];
+        }
+    }
+    if (!rel) rel = FNAppRelativeDyldPath(appRoot, mapped);
+    if (rel) {
+        if (![fm fileExistsAtPath:mapped]) {
+            [notes addObject:
+                [NSString stringWithFormat:@"%@ -> %@ (missing in bundle, weak-linked)", depStr, rel]];
+            *weakRef = YES;
+            if (isFramework) {
+                [unresolvedNames addObject:[NSString stringWithUTF8String:fwName]];
+            } else {
+                char base[FN_MAX_NAME];
+                FNBasename(dep, base, sizeof(base));
+                [unresolvedNames addObject:[NSString stringWithUTF8String:base]];
+            }
+        }
+        *target = rel;
+        return YES;
+    }
+
+    // Resolved outside the app: keep if the device has it, else weak-link.
+    if (FNDevicePathExists(mapped, devCache)) {
+        *target = mapped;
+        return YES;
+    }
+    *weakRef = YES;
+    return YES;
+}
+
+// Patch a single Mach-O file of the converted bundle.
+// Returns nil on success (including "skipped"), or an error description.
+static NSString *FNPatchBinary(NSString *file,
+                               NSString *appRoot, NSString *execDir, NSString *srcRoot,
+                               NSDictionary<NSString *, NSString *> *shimTargets,
+                               FNFileOutcome *out) {
+    FNMachO m;
+    FNBuffer owned;
+    FNError err = FNMachOAnalyzeFile(file.fileSystemRepresentation, &m, &owned);
+    if (err != FN_OK) {
+        if (err == FN_ERR_NOT_ARM64) {
+            out.analyzed = YES;
+            out.hasArm64 = NO;
+            FNBufferFree(&owned);
+            return nil;   // reported as Intel-only
+        }
+        if (err == FN_ERR_BAD_MACHO) {
+            // A non-Mach-O file whose first four bytes happened to look like a
+            // magic number: not something we need to convert.
+            FNBufferFree(&owned);
+            return nil;
+        }
+        FNBufferFree(&owned);
+        return [NSString stringWithFormat:@"%@: %@", file.lastPathComponent, FNErrString(err)];
+    }
+    out.analyzed = YES;
+    out.isFat = m.isFat;
+    out.hasArm64 = (m.cputype == FN_CPU_TYPE_ARM64);
+    if (!out.hasArm64) { FNMachOFree(&m); FNBufferFree(&owned); return nil; }
+    if (m.isEncrypted) {
+        out.encrypted = YES;
+        out.analyzed = YES;
+        out.hasArm64 = YES;
+        [out.notes addObject:@"encrypted Mach-O; left untouched and cannot be loaded"];
+        FNMachOFree(&m); FNBufferFree(&owned);
+        return nil;
+    }
+
+    // rpath array for resolution (original values).
+    const char **rpaths = NULL;
+    if (m.rpathCount) {
+        rpaths = (const char **)malloc(m.rpathCount * sizeof(char *));
+        for (size_t i = 0; i < m.rpathCount; i++) rpaths[i] = m.rpaths[i].path;
+    }
+
+    NSString *fileDirOld = FNOldLoaderDir(appRoot, file);
+    NSMutableDictionary<NSString *, NSNumber *> *devCache = [NSMutableDictionary dictionary];
+    FNRewriteList rw = {0};
+
+    for (size_t i = 0; i < m.dylibCount; i++) {
+        if (m.dylibs[i].cmd == FN_LC_ID_DYLIB) continue;
+        const char *dep = m.dylibs[i].path;
+        NSString *target = nil;
+        BOOL weak = NO;
+        FNPlanDependency(dep, fileDirOld, file, execDir, appRoot, srcRoot,
+                         rpaths, m.rpathCount, shimTargets, devCache,
+                         out.unresolved, out.notes, &target, &weak);
+        // A single rewrite carries both the new path and the weak flag: dyld only
+        // applies the first matching rewrite, so two entries would drop the flag.
+        if (target) {
+            FNRewriteListAdd(&rw, dep, target.UTF8String, weak);
+        } else if (weak) {
+            FNRewriteListAdd(&rw, dep, dep, true);
+        }
+    }
+
+    // Rewrite in-app rpaths to "@loader_path/<relative-from-this-binary>".
+    for (size_t i = 0; i < m.rpathCount; i++) {
+        const char *rp = m.rpaths[i].path;
+        char resolved[FN_MAX_PATH];
+        if (!FNResolveDyldPath(rp, fileDirOld.fileSystemRepresentation,
+                               execDir.fileSystemRepresentation,
+                               rpaths, m.rpathCount, resolved, sizeof(resolved))) {
+            continue;
+        }
+        NSString *mapped = FNMapOldLayoutToNew(appRoot, [NSString stringWithUTF8String:resolved]);
+        NSString *rel = FNRelativePath(file.stringByDeletingLastPathComponent, mapped);
+        if (rel.length == 0) continue;
+        NSString *newRp = [@"@loader_path/" stringByAppendingString:rel];
+        if (![newRp isEqualToString:rp]) {
+            FNRewriteListAdd(&rw, rp, newRp.UTF8String, false);
+        }
+    }
+
+    // Embedded framework binaries get a flat iOS-style install name.  For
+    // versioned frameworks this points at the versionless symlink, which is
+    // what dependent binaries and our @rpath entries expect.
+    NSString *installName = nil;
+    NSString *fwBinaryName = FNFrameworkBinaryName(file);
+    if (fwBinaryName) {
+        installName = [NSString stringWithFormat:
+            @"@rpath/%@.framework/%@", fwBinaryName, fwBinaryName];
+    }
+
+    FNPatchOptions opts;
+    FNPatchOptionsInit(&opts);
+    opts.minOS = FNVersionMake(15, 0, 0);
+    opts.sdk = FNVersionMake(17, 0, 0);
+    opts.rewrites = rw.items;
+    opts.rewriteCount = rw.count;
+    opts.addRPaths = kFNStandardRPaths;
+    opts.addRPathCount = kFNStandardRPathCount;
+    if (installName) {
+        opts.rewriteInstallName = true;
+        opts.installName = installName.UTF8String;
+    }
+    const char **names = NULL;
+    size_t nameCount = out.unresolved.count;
+    if (nameCount) {
+        names = (const char **)calloc(nameCount, sizeof(char *));
+        if (!names) {
+            FNRewriteListFree(&rw);
+            free(rpaths);
+            FNMachOFree(&m);
+            FNBufferFree(&owned);
+            return [NSString stringWithFormat:@"%@: out of memory", file.lastPathComponent];
+        }
+        for (size_t i = 0; i < nameCount; i++) {
+            names[i] = strdup(out.unresolved[i].UTF8String);
+        }
+        opts.unresolvedFrameworks = names;
+        opts.unresolvedCount = nameCount;
+    }
+
+    FNPatchResult pr;
+    FNError perr = FNPatchMachOFile(file.fileSystemRepresentation, &opts, &pr);
+
+    for (size_t i = 0; i < nameCount; i++) free((void *)names[i]);
+    free(names);
+    FNRewriteListFree(&rw);
+    free(rpaths);
+    FNMachOFree(&m);
+    FNBufferFree(&owned);
+
+    if (perr != FN_OK) {
+        if (perr == FN_ERR_NO_ROOM) {
+            return [NSString stringWithFormat:
+                @"%@: the load-command table has no room for the rewritten paths "
+                 "(needs %u more bytes). This binary cannot be converted automatically.",
+                 file.lastPathComponent, pr.bytesOverflow];
+        }
+        return [NSString stringWithFormat:@"%@: %@", file.lastPathComponent, FNErrString(perr)];
+    }
+    out.patched = YES;
+    out.platformPatched = pr.platformPatched;
+    out.depsRewritten = pr.depsRewritten;
+    out.weakLinked = pr.depsWeakLinked;
+    out.rpathsAdded = pr.rpathsAdded;
+    out.rpathsRewritten = pr.rpathsRewritten;
+    out.commandsDropped = pr.commandsDropped;
+    return nil;
+}
+
+// ---------------------------------------------------------------------------
+// Bundle conversion
+// ---------------------------------------------------------------------------
+
+// Recursively copy a directory tree, recreating symbolic links as links instead
+// of following them.  Frameworks inside macOS bundles rely on links such as
+// "Versions/Current -> A" and "Foo -> Versions/Current/Foo"; flattening them
+// breaks both the original layout and our dependency resolver.
+static BOOL FNCopyPreservingLinks(NSString *src, NSString *dst, NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attr = [fm attributesOfItemAtPath:src error:error];
+    if (!attr) return NO;
+    NSString *type = attr[NSFileType];
+
+    if ([type isEqualToString:NSFileTypeSymbolicLink]) {
+        NSString *target = [fm destinationOfSymbolicLinkAtPath:src error:error];
+        if (!target) return NO;
+        [fm removeItemAtPath:dst error:nil];
+        return [fm createSymbolicLinkAtPath:dst withDestinationPath:target error:error];
+    }
+    if ([type isEqualToString:NSFileTypeDirectory]) {
+        if (![fm createDirectoryAtPath:dst withIntermediateDirectories:YES
+                            attributes:nil error:error]) {
+            return NO;
+        }
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:src error:error];
+        if (!names) return NO;
+        for (NSString *name in names) {
+            NSString *from = [src stringByAppendingPathComponent:name];
+            NSString *to = [dst stringByAppendingPathComponent:name];
+            if (!FNCopyPreservingLinks(from, to, error)) return NO;
+        }
+        return YES;
+    }
+    if ([type isEqualToString:NSFileTypeRegular]) {
+        [fm removeItemAtPath:dst error:nil];
+        return [fm copyItemAtPath:src toPath:dst error:error];
+    }
+    // Sockets, devices and FIFOs do not belong in an app bundle.
+    return YES;
+}
+
+// Collect regular files recursively without following symlinks.
+static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        NSDictionary *attr = [fm attributesOfItemAtPath:full error:nil];
+        NSString *type = attr[NSFileType];
+        if ([type isEqualToString:NSFileTypeSymbolicLink]) continue;
+        if ([type isEqualToString:NSFileTypeDirectory]) {
+            FNCollectFiles(full, files);
+        } else if (type) {
+            [files addObject:full];
+        }
+    }
+}
+
+@implementation FNMacAppConverter
 
 + (BOOL)isMacAppBundleAtPath:(NSString *)path {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -45,122 +634,26 @@ static NSError *FNError(NSInteger code, NSString *msg) {
     return nil;
 }
 
-#pragma mark - File helpers
-
-static BOOL FNIsMachOFile(NSString *path) {
-    FILE *f = fopen(path.fileSystemRepresentation, "rb");
-    if (!f) return NO;
-    uint32_t magic = 0;
-    size_t n = fread(&magic, 1, 4, f);
-    fclose(f);
-    return n == 4 && (magic == 0xfeedfacf || magic == 0xcafebabe || magic == 0xbebafeca);
++ (NSDictionary *)compatibilityReportForBundleAtPath:(NSString *)bundlePath {
+    NSData *data = [NSData dataWithContentsOfFile:
+        [bundlePath stringByAppendingPathComponent:@"FNCompatibilityReport.json"]];
+    if (!data) return nil;
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 }
 
-// Copy the *contents* of src into dst (merging). Existing files are kept unless overwrite == YES.
-static BOOL FNMergeCopy(NSString *src, NSString *dst, BOOL overwrite, NSError **error) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm createDirectoryAtPath:dst withIntermediateDirectories:YES attributes:nil error:error]) return NO;
-    for (NSString *name in [fm contentsOfDirectoryAtPath:src error:nil] ?: @[]) {
-        NSString *s = [src stringByAppendingPathComponent:name];
-        NSString *d = [dst stringByAppendingPathComponent:name];
-        // resolve symlinks so we never create links that point outside the sandbox
-        NSString *real = s.stringByResolvingSymlinksInPath;
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:real isDirectory:&isDir]) continue;
-        if (isDir) {
-            if (!FNMergeCopy(real, d, overwrite, error)) return NO;
-        } else {
-            if ([fm fileExistsAtPath:d]) {
-                if (!overwrite) continue;
-                [fm removeItemAtPath:d error:nil];
-            }
-            if (![fm copyItemAtPath:real toPath:d error:error]) return NO;
-        }
-    }
-    return YES;
-}
-
-// Foo.framework/Versions/A/{Foo,Resources/...}  ->  Foo.framework/{Foo,Info.plist,...}
-static BOOL FNFlattenFramework(NSString *src, NSString *dst, NSError **error) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *versions = [src stringByAppendingPathComponent:@"Versions"];
-    NSString *root = src;
-    if ([fm fileExistsAtPath:versions]) {
-        NSString *cur = [versions stringByAppendingPathComponent:@"Current"];
-        if ([fm fileExistsAtPath:cur]) {
-            root = cur.stringByResolvingSymlinksInPath;
-        } else {
-            NSArray *vs = [[fm contentsOfDirectoryAtPath:versions error:nil] sortedArrayUsingSelector:@selector(compare:)];
-            if (vs.count) root = [versions stringByAppendingPathComponent:vs.lastObject];
-        }
-    }
-    if (!FNMergeCopy(root, dst, YES, error)) return NO;
-    NSString *resources = [dst stringByAppendingPathComponent:@"Resources"];
-    NSString *infoInRes = [resources stringByAppendingPathComponent:@"Info.plist"];
-    NSString *info = [dst stringByAppendingPathComponent:@"Info.plist"];
-    if ([fm fileExistsAtPath:infoInRes] && ![fm fileExistsAtPath:info]) {
-        [fm copyItemAtPath:infoInRes toPath:info error:nil];
-    }
-    return YES;
-}
-
-#pragma mark - Mach-O patching
-
-// "@loader_path/../../Frameworks" for a binary at <app>/Frameworks/X.framework/X
-static NSString *FNShimPrefixForFile(NSString *file, NSString *appRoot) {
-    NSString *dir = file.stringByDeletingLastPathComponent;
-    NSString *rel = [dir hasPrefix:appRoot] ? [dir substringFromIndex:appRoot.length] : @"";
-    NSUInteger depth = 0;
-    for (NSString *c in rel.pathComponents) if (![c isEqualToString:@"/"] && c.length) depth++;
-    NSMutableString *p = [NSMutableString stringWithString:@"@loader_path/"];
-    for (NSUInteger i = 0; i < depth; i++) [p appendString:@"../"];
-    [p appendString:@"Frameworks"];
-    return p;
-}
-
-typedef struct { int patched; int rewritten; int unresolved; int sawArm64; char firstUnresolved[128]; } FNFileReport;
-
-static NSString *FNPatchFile(NSString *file, NSString *appRoot, FNFileReport *rep) {
-    NSString *prefix = FNShimPrefixForFile(file, appRoot);
-    __block int arm64Slices = 0, failures = 0;
-    __block FNFileReport r = {0};
-    __block NSString *failure = nil;
-    NSString *parseError = LCParseMachO(file.fileSystemRepresentation, false,
-        ^(const char *path, struct mach_header_64 *header, int fd, void *filePtr) {
-            FNPatchResult pr;
-            int rc = FNPatchThinMachO(header, prefix.UTF8String, &pr);
-            if (rc == FN_ERR_NOT_ARM64) return;
-            if (rc != FN_OK) {
-                failures++;
-                failure = rc == FN_ERR_NO_ROOM
-                    ? @"a dependency path does not fit in the binary's load commands"
-                    : @"unsupported or damaged Mach-O header";
-                return;
-            }
-            arm64Slices++;
-            r.patched += pr.platformPatched;
-            r.rewritten += pr.depsRewritten;
-            if (pr.unresolvedCount && r.unresolved == 0) {
-                r.unresolved = pr.unresolvedCount;
-                strlcpy(r.firstUnresolved, pr.firstUnresolved, sizeof(r.firstUnresolved));
-            }
-        });
-    if (parseError) return parseError;
-    if (failures) return failure;
-    r.sawArm64 = arm64Slices;
-    *rep = r;
-    return nil;
-}
-
-#pragma mark - Conversion
-
-+ (BOOL)convertMacAppAtPath:(NSString *)macApp intoPayloadAt:(NSString *)payload error:(NSError **)error {
++ (BOOL)convertMacAppAtPath:(NSString *)macApp
+              intoPayloadAt:(NSString *)payload
+                      error:(NSError **)error {
+    macApp = macApp.stringByResolvingSymlinksInPath;
+    payload = payload.stringByResolvingSymlinksInPath;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *contents = [macApp stringByAppendingPathComponent:@"Contents"];
-    NSDictionary *srcInfo = [NSDictionary dictionaryWithContentsOfFile:[contents stringByAppendingPathComponent:@"Info.plist"]];
+    NSDictionary *srcInfo = [NSDictionary dictionaryWithContentsOfFile:
+        [contents stringByAppendingPathComponent:@"Info.plist"]];
     NSString *exeName = srcInfo[@"CFBundleExecutable"];
     if (!srcInfo || !exeName.length) {
-        if (error) *error = FNError(1, @"Info.plist of the macOS app is missing or has no CFBundleExecutable.");
+        if (error) *error = FNError(FN_ERR_PLIST,
+            @"Info.plist of the macOS app is missing or has no CFBundleExecutable.");
         return NO;
     }
 
@@ -168,107 +661,286 @@ static NSString *FNPatchFile(NSString *file, NSString *appRoot, FNFileReport *re
     [fm removeItemAtPath:dest error:nil];
     if (![fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:error]) return NO;
 
-    // 1. Flatten the layout: MacOS/* and Resources/* go to the root, Frameworks/ stays.
-    if (!FNMergeCopy([contents stringByAppendingPathComponent:@"MacOS"], dest, YES, error)) return NO;
-    if (!FNMergeCopy([contents stringByAppendingPathComponent:@"Resources"], dest, NO, error)) return NO;
+    // 1. Preserve the complete macOS layout (including symlinks/versioned frameworks).
+    if (!FNCopyPreservingLinks(contents, [dest stringByAppendingPathComponent:@"Contents"], error)) return NO;
 
-    NSString *srcFw = [contents stringByAppendingPathComponent:@"Frameworks"];
-    for (NSString *name in [fm contentsOfDirectoryAtPath:srcFw error:nil] ?: @[]) {
-        NSString *s = [srcFw stringByAppendingPathComponent:name];
-        NSString *d = [[dest stringByAppendingPathComponent:@"Frameworks"] stringByAppendingPathComponent:name];
-        [fm createDirectoryAtPath:d.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        if ([name.pathExtension isEqualToString:@"framework"]) {
-            if (!FNFlattenFramework(s, d, error)) return NO;
-        } else {
-            [fm removeItemAtPath:d error:nil];
-            if (![fm copyItemAtPath:s.stringByResolvingSymlinksInPath toPath:d error:error]) return NO;
+    // 2. Frameworks live at the root (iOS-visible), Contents/Frameworks is a link.
+    NSString *contentsFw = [dest stringByAppendingPathComponent:@"Contents/Frameworks"];
+    NSString *rootFw = [dest stringByAppendingPathComponent:@"Frameworks"];
+    NSDictionary *fwAttr = [fm attributesOfItemAtPath:contentsFw error:nil];
+    NSString *fwType = fwAttr[NSFileType];
+    if ([fwType isEqualToString:NSFileTypeSymbolicLink]) {
+        // Already-converted bundle: keep the root Frameworks directory if the
+        // source has one, then replace the link with a fresh one.
+        [fm removeItemAtPath:contentsFw error:nil];
+        NSString *srcRootFw = [macApp stringByAppendingPathComponent:@"Frameworks"];
+        if ([fm fileExistsAtPath:srcRootFw]) {
+            if (!FNCopyPreservingLinks(srcRootFw, rootFw, error)) return NO;
         }
+    } else if ([fwType isEqualToString:NSFileTypeDirectory]) {
+        if (![fm moveItemAtPath:contentsFw toPath:rootFw error:error]) return NO;
     }
-
-    // 2. Fenestra shim frameworks (AppKit, Cocoa, ...) shipped inside the host app.
-    NSString *fenestra = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Fenestra"];
-    NSString *shims = [fenestra stringByAppendingPathComponent:@"Shims"];
-    for (NSString *name in [fm contentsOfDirectoryAtPath:shims error:nil] ?: @[]) {
-        if (![name.pathExtension isEqualToString:@"framework"]) continue;
-        NSString *d = [[dest stringByAppendingPathComponent:@"Frameworks"] stringByAppendingPathComponent:name];
-        [fm createDirectoryAtPath:d.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        [fm removeItemAtPath:d error:nil];
-        [fm copyItemAtPath:[shims stringByAppendingPathComponent:name] toPath:d error:nil];
-    }
-
-    // 3. Drop-in replacements: a bundled macOS dylib (SDL2, GLFW, ...) is swapped for an iOS build.
-    NSString *repl = [fenestra stringByAppendingPathComponent:@"Replacements"];
-    NSMutableSet<NSString *> *replaced = [NSMutableSet set];
-    NSMutableArray<NSString *> *notes = [NSMutableArray array];
-    NSDirectoryEnumerator *en = [fm enumeratorAtPath:dest];
-    for (NSString *rel in en) {
-        NSString *full = [dest stringByAppendingPathComponent:rel];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:full isDirectory:&isDir] || isDir) continue;
-        NSString *candidate = [repl stringByAppendingPathComponent:full.lastPathComponent];
-        if ([full.pathExtension isEqualToString:@"dylib"] && [fm fileExistsAtPath:candidate]) {
-            [fm removeItemAtPath:full error:nil];
-            if ([fm copyItemAtPath:candidate toPath:full error:nil]) {
-                [replaced addObject:full];
-                [notes addObject:[NSString stringWithFormat:@"replaced %@ with iOS build", full.lastPathComponent]];
-            }
-        }
-    }
-
-    // 4. Retarget every remaining Mach-O (main binary, helper dylibs, flattened frameworks).
-    NSMutableArray<NSString *> *intelOnly = [NSMutableArray array];
-    NSMutableArray<NSString *> *unresolved = [NSMutableArray array];
-    NSMutableArray<NSString *> *machOs = [NSMutableArray array];
-    en = [fm enumeratorAtPath:dest];
-    for (NSString *rel in en) {
-        NSString *full = [dest stringByAppendingPathComponent:rel];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir && FNIsMachOFile(full)) [machOs addObject:full];
-    }
-    for (NSString *full in machOs) {
-        if ([replaced containsObject:full]) continue;
-        // copy-delete-move so the kernel drops any cached code-signature state of the old file
-        NSString *tmp = [full stringByAppendingString:@".fn_tmp"];
-        [fm removeItemAtPath:tmp error:nil];
-        if ([fm copyItemAtPath:full toPath:tmp error:nil]) { [fm removeItemAtPath:full error:nil]; [fm moveItemAtPath:tmp toPath:full error:nil]; }
-
-        FNFileReport rep = {0};
-        NSString *err = FNPatchFile(full, dest, &rep);
-        if (err) {
-            if (error) *error = FNError(2, [NSString stringWithFormat:@"%@: %@", full.lastPathComponent, err]);
+    if (![fm fileExistsAtPath:rootFw]) {
+        if (![fm createDirectoryAtPath:rootFw withIntermediateDirectories:YES
+                            attributes:nil error:error]) {
             return NO;
         }
-        if (rep.sawArm64 == 0) [intelOnly addObject:full.lastPathComponent];
-        if (rep.unresolved) [unresolved addObject:[NSString stringWithFormat:@"%@ needs %s", full.lastPathComponent, rep.firstUnresolved]];
     }
-    NSString *mainExe = [dest stringByAppendingPathComponent:exeName];
-    if ([intelOnly containsObject:exeName] || ![fm fileExistsAtPath:mainExe]) {
-        if (error) *error = FNError(3, @"This macOS app has no arm64 (Apple Silicon) slice. Fenestra only runs arm64 apps.");
+    [fm removeItemAtPath:contentsFw error:nil];
+    [fm createSymbolicLinkAtPath:contentsFw withDestinationPath:@"../Frameworks" error:nil];
+
+    // 3. Root executable: the copy LiveContainer/ZSign/NSBundle see and launch.
+    NSString *srcExe = [contents stringByAppendingPathComponent:
+        [@"MacOS" stringByAppendingPathComponent:exeName]];
+    NSString *rootExe = [dest stringByAppendingPathComponent:exeName];
+    NSString *srcExeResolved = srcExe.stringByResolvingSymlinksInPath;
+    if (![fm fileExistsAtPath:srcExeResolved]) {
+        if (error) *error = FNError(FN_ERR_PLIST,
+            [NSString stringWithFormat:@"Contents/MacOS/%@ is missing.", exeName]);
+        return NO;
+    }
+    [fm removeItemAtPath:rootExe error:nil];
+    if (![fm copyItemAtPath:srcExeResolved toPath:rootExe error:error]) return NO;
+
+    // 4. Resources mirror for iOS tooling that expects <bundle>/Resources.
+    NSString *srcRes = [dest stringByAppendingPathComponent:@"Contents/Resources"];
+    NSString *rootRes = [dest stringByAppendingPathComponent:@"Resources"];
+    if ([fm fileExistsAtPath:srcRes]) {
+        [fm removeItemAtPath:rootRes error:nil];
+        [fm createSymbolicLinkAtPath:rootRes withDestinationPath:@"Contents/Resources" error:nil];
+    }
+
+    // 5. Install Fenestra shim frameworks.
+    NSString *fenestraDir = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Fenestra"];
+    NSString *shimsDir = [fenestraDir stringByAppendingPathComponent:@"Shims"];
+    NSMutableDictionary<NSString *, NSString *> *shimTargets = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *shimsInstalled = [NSMutableArray array];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:shimsDir error:nil] ?: @[]) {
+        if (![name.pathExtension isEqualToString:@"framework"]) continue;
+        NSString *src = [shimsDir stringByAppendingPathComponent:name];
+        NSString *dst = [rootFw stringByAppendingPathComponent:name];
+        [fm removeItemAtPath:dst error:nil];
+        if (![fm copyItemAtPath:src toPath:dst error:nil]) continue;
+        NSString *stem = [name substringToIndex:name.length - @".framework".length];
+        shimTargets[stem] = [NSString stringWithFormat:@"@rpath/%@/%@", name, stem];
+        [shimsInstalled addObject:name];
+    }
+    // Cocoa is an umbrella for AppKit; the AppKit shim re-exports Foundation.
+    if (shimTargets[@"AppKit"]) shimTargets[@"Cocoa"] = shimTargets[@"AppKit"];
+
+    // 6. Drop-in iOS replacements for bundled macOS dylibs/frameworks.
+    //    A replacement may be a bare dylib/framework binary (same file name) or a
+    //    complete .framework directory.  Replaced files are not patched again:
+    //    they are already built for iOS and may be signed.
+    NSString *replDir = [fenestraDir stringByAppendingPathComponent:@"Replacements"];
+    NSMutableArray<NSString *> *notes = [NSMutableArray array];
+    NSMutableArray<NSString *> *replacementNotes = [NSMutableArray array];
+    NSMutableSet<NSString *> *replacedFiles = [NSMutableSet set];
+
+    // macOS-only sub-bundles are preserved and their Mach-O files are retargeted,
+    // but LiveContainer has no way to launch them as iOS extensions/helpers.
+    for (NSString *sub in @[@"PlugIns", @"XPCServices", @"Helpers", @"LoginItems"]) {
+        NSString *dir = [[dest stringByAppendingPathComponent:@"Contents"]
+            stringByAppendingPathComponent:sub];
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+        if (entries.count) {
+            [notes addObject:[NSString stringWithFormat:
+                @"Contents/%@ is preserved but macOS extensions/helpers cannot be launched on iOS",
+                sub]];
+        }
+    }
+
+    for (NSString *name in [fm contentsOfDirectoryAtPath:replDir error:nil] ?: @[]) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"framework"]) continue;
+        NSString *srcFw = [replDir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:srcFw isDirectory:&isDir] || !isDir) continue;
+        NSString *dstFw = [rootFw stringByAppendingPathComponent:name];
+        if (![fm fileExistsAtPath:dstFw]) continue;
+        [fm removeItemAtPath:dstFw error:nil];
+        if ([fm copyItemAtPath:srcFw toPath:dstFw error:nil]) {
+            NSString *note = [NSString stringWithFormat:@"replaced %@ with an iOS build", name];
+            [replacementNotes addObject:note];
+            [notes addObject:note];
+            NSMutableArray<NSString *> *fwFiles = [NSMutableArray array];
+            FNCollectFiles(dstFw, fwFiles);
+            [replacedFiles addObjectsFromArray:fwFiles];
+        }
+    }
+
+    NSMutableArray<NSString *> *allFiles = [NSMutableArray array];
+    FNCollectFiles(dest, allFiles);
+    for (NSString *full in allFiles) {
+        NSString *base = full.lastPathComponent;
+        NSString *candidate = [replDir stringByAppendingPathComponent:base];
+        BOOL candidateIsDir = NO;
+        if (![fm fileExistsAtPath:candidate isDirectory:&candidateIsDir] || candidateIsDir) continue;
+        BOOL isDylib = [full.pathExtension.lowercaseString isEqualToString:@"dylib"];
+        BOOL isFrameworkBinary = FNIsFrameworkBinaryPath(full);
+        if (!isDylib && !isFrameworkBinary) continue;
+        [fm removeItemAtPath:full error:nil];
+        if ([fm copyItemAtPath:candidate toPath:full error:nil]) {
+            NSString *note = [NSString stringWithFormat:@"replaced %@ with an iOS build", base];
+            [replacementNotes addObject:note];
+            [notes addObject:note];
+            [replacedFiles addObject:full];
+        }
+    }
+
+    // 7. Rewrite and retarget every remaining Mach-O.
+    NSString *execDir = [dest stringByAppendingPathComponent:@"Contents/MacOS"];
+    NSMutableArray<NSDictionary *> *binaries = [NSMutableArray array];
+    NSMutableArray<NSString *> *intelOnly = [NSMutableArray array];
+    NSMutableArray<NSString *> *encrypted = [NSMutableArray array];
+    NSMutableArray<NSString *> *unresolvedAll = [NSMutableArray array];
+    NSMutableArray<NSString *> *patchErrors = [NSMutableArray array];
+    int patchedCount = 0;
+
+    for (NSString *full in allFiles) {
+        if (!FNIsMachOFile(full)) continue;
+        if ([replacedFiles containsObject:full]) continue;   // already an iOS build
+        BOOL isShim = NO;
+        for (NSString *name in shimsInstalled) {
+            NSString *prefix = [rootFw stringByAppendingPathComponent:
+                [name stringByAppendingString:@"/"]];
+            if ([full hasPrefix:prefix]) { isShim = YES; break; }
+        }
+        if (isShim) continue;
+
+        FNFileOutcome *out = [FNFileOutcome new];
+        NSString *perr = FNPatchBinary(full, dest, execDir, macApp, shimTargets, out);
+        if (perr) { [patchErrors addObject:perr]; continue; }
+        if (!out.analyzed) continue;   // false-positive magic bytes, not a Mach-O
+        if (!out.hasArm64) {
+            [intelOnly addObject:[full substringFromIndex:dest.length + 1]];
+            continue;
+        }
+        if (out.encrypted) {
+            [encrypted addObject:[full substringFromIndex:dest.length + 1]];
+        }
+        if (out.patched) patchedCount++;
+        [unresolvedAll addObjectsFromArray:out.unresolved];
+        [notes addObjectsFromArray:out.notes];
+        [binaries addObject:@{
+            @"path": [full substringFromIndex:dest.length + 1],
+            @"patched": @(out.patched),
+            @"fat": @(out.isFat),
+            @"platformPatched": @(out.platformPatched),
+            @"depsRewritten": @(out.depsRewritten),
+            @"weakLinked": @(out.weakLinked),
+            @"rpathsAdded": @(out.rpathsAdded),
+            @"unresolved": out.unresolved ?: @[],
+            @"notes": out.notes ?: @[],
+        }];
+    }
+
+    if (patchErrors.count) {
+        if (error) *error = FNError(FN_ERR_PATCH, [patchErrors componentsJoinedByString:@"\n"]);
         return NO;
     }
 
-    // 5. Info.plist the iOS tooling understands.
+    // The main executable must have been patched, otherwise nothing will run.
+    if ([encrypted containsObject:exeName]) {
+        if (error) *error = FNError(FN_ERR_PATCH,
+            @"The main executable is encrypted (FairPlay). Fenestra needs a decrypted arm64 app.");
+        return NO;
+    }
+    BOOL mainPatched = NO;
+    for (NSDictionary *b in binaries) {
+        if ([b[@"path"] isEqualToString:exeName] && [b[@"patched"] boolValue]) {
+            mainPatched = YES;
+            break;
+        }
+    }
+    if (!mainPatched) {
+        if (error) *error = FNError(FN_ERR_NO_ARM64,
+            @"This macOS app has no arm64 (Apple Silicon) main executable. "
+             "Fenestra only runs arm64 apps.");
+        return NO;
+    }
+
+    // 8. iOS-ified Info.plist at the bundle root.  Contents/Info.plist stays original.
     NSMutableDictionary *info = [srcInfo mutableCopy];
-    [info removeObjectsForKeys:@[@"LSMinimumSystemVersion", @"LSApplicationCategoryType", @"NSPrincipalClass",
-                                 @"CFBundleSupportedPlatforms", @"DTPlatformName", @"DTSDKName"]];
+    [info removeObjectsForKeys:@[
+        @"LSMinimumSystemVersion", @"LSMinimumSystemVersionByArchitecture",
+        @"LSApplicationCategoryType", @"NSPrincipalClass",
+        @"NSMainNibFile", @"NSMainStoryboardFile",
+        @"CFBundleSupportedPlatforms", @"DTPlatformName", @"DTSDKName", @"DTPlatformVersion",
+        @"DTSDKBuild", @"DTCompiler", @"BuildMachineOSBuild", @"LSEnvironment",
+        @"CFBundleIconFile",
+    ]];
+    info[@"CFBundleExecutable"] = exeName;
+    if (!info[@"CFBundleVersion"]) info[@"CFBundleVersion"] = @"1";
+    if (!info[@"CFBundleShortVersionString"])
+        info[@"CFBundleShortVersionString"] = info[@"CFBundleVersion"];
+    if (!info[@"CFBundleName"])
+        info[@"CFBundleName"] = [exeName stringByDeletingPathExtension];
+    if (!info[@"CFBundleDisplayName"])
+        info[@"CFBundleDisplayName"] = info[@"CFBundleName"];
+    if (!info[@"CFBundleInfoDictionaryVersion"])
+        info[@"CFBundleInfoDictionaryVersion"] = @"6.0";
     info[@"CFBundleSupportedPlatforms"] = @[@"iPhoneOS"];
     info[@"MinimumOSVersion"] = @"15.0";
     info[@"UIDeviceFamily"] = @[@1, @2];
     info[@"CFBundlePackageType"] = @"APPL";
+    info[@"LSRequiresIPhoneOS"] = @YES;
     info[@"FNConvertedFromMacOS"] = @YES;
-    if (unresolved.count) info[@"FNUnresolvedMacFrameworks"] = unresolved;
+    if (unresolvedAll.count) {
+        info[@"FNUnresolvedMacFrameworks"] = [[NSSet setWithArray:unresolvedAll] allObjects];
+    }
     if (notes.count) info[@"FNConversionNotes"] = notes;
+
+    // 9. Machine-readable compatibility report (also shown in the app UI).
+    NSSet<NSString *> *unresolvedSet = [NSSet setWithArray:unresolvedAll];
+    NSString *summaryText = [NSString stringWithFormat:
+        @"%d binaries converted, %lu dependencies unresolved",
+        patchedCount, (unsigned long)unresolvedSet.count];
+    info[@"FNReportSummary"] = summaryText;
     if (![info writeToFile:[dest stringByAppendingPathComponent:@"Info.plist"] atomically:YES]) {
-        if (error) *error = FNError(4, @"Could not write Info.plist.");
+        if (error) *error = FNError(FN_ERR_INFO_WRITE, @"Could not write the converted Info.plist.");
+        return NO;
+    }
+
+    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+    iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
+    NSString *convertedAt = [iso stringFromDate:NSDate.date];
+    NSDictionary *report = @{
+        @"formatVersion": @1,
+        @"convertedAt": convertedAt,
+        @"source": macApp.lastPathComponent,
+        @"executable": exeName,
+        @"summary": @{
+            @"canLaunch": @YES,
+            @"likelyRunnable": @(unresolvedSet.count == 0),
+            @"binariesPatched": @(patchedCount),
+            @"intelOnlyBinaries": intelOnly,
+            @"encryptedBinaries": encrypted,
+            @"unresolvedDependencyCount": @(unresolvedSet.count),
+            @"unresolvedDependencies": unresolvedSet.allObjects,
+            @"shimsInstalled": shimsInstalled,
+            @"replacements": replacementNotes,
+            @"notes": notes,
+            @"text": summaryText,
+        },
+        @"binaries": binaries,
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:report
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:nil];
+    if (!json || ![json writeToFile:
+            [dest stringByAppendingPathComponent:@"FNCompatibilityReport.json"] atomically:YES]) {
+        if (error) *error = FNError(FN_ERR_REPORT, @"Could not write FNCompatibilityReport.json.");
         return NO;
     }
     return YES;
 }
 
-+ (BOOL)convertExtractedMacAppInDirectory:(NSString *)directory intoPayloadAt:(NSString *)payload error:(NSError **)error {
++ (BOOL)convertExtractedMacAppInDirectory:(NSString *)directory
+                            intoPayloadAt:(NSString *)payload
+                                    error:(NSError **)error {
     NSString *app = [self findMacAppBundleInDirectory:directory];
     if (!app) {
-        if (error) *error = FNError(5, @"No macOS .app bundle found in the archive.");
+        if (error) *error = FNError(FN_ERR_NO_BUNDLE, @"No macOS .app bundle found in the archive.");
         return NO;
     }
     return [self convertMacAppAtPath:app intoPayloadAt:payload error:error];

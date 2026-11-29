@@ -44,9 +44,81 @@ struct LCAppSettingsView: View {
         self.appInfo = model.appInfo
         self._model = ObservedObject(wrappedValue: model)
     }
+
+    /// Fenestra writes FNCompatibilityReport.json next to Info.plist when a macOS
+    /// app is converted.  Show the honest conversion result in the app settings.
+    private var fenestraReport: [String: Any]? {
+        let url = URL(fileURLWithPath: appInfo.bundlePath())
+            .appendingPathComponent("FNCompatibilityReport.json")
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let report = object as? [String: Any] else {
+            return nil
+        }
+        return report
+    }
     
     var body: some View {
         Form {
+            if let report = fenestraReport, let summary = report["summary"] as? [String: Any] {
+                Section {
+                    HStack {
+                        Text("Fenestra")
+                        Spacer()
+                        Text(summary["text"] as? String ?? "")
+                            .foregroundColor(.gray)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    HStack {
+                        Text("Likely runnable")
+                        Spacer()
+                        let runnable = summary["likelyRunnable"] as? Bool ?? false
+                        Label(runnable ? "Yes" : "Needs testing",
+                              systemImage: runnable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(runnable ? .green : .orange)
+                    }
+                    if let unresolved = summary["unresolvedDependencies"] as? [String],
+                       !unresolved.isEmpty {
+                        NavigationLink {
+                            List(unresolved, id: \.self) { Text($0) }
+                                .navigationTitle("Unresolved dependencies")
+                        } label: {
+                            HStack {
+                                Text("Unresolved dependencies")
+                                Spacer()
+                                Text("\(unresolved.count)").foregroundColor(.gray)
+                            }
+                        }
+                    }
+                    if let intel = summary["intelOnlyBinaries"] as? [String], !intel.isEmpty {
+                        NavigationLink {
+                            List(intel, id: \.self) { Text($0) }
+                                .navigationTitle("Intel-only binaries")
+                        } label: {
+                            HStack {
+                                Text("Intel-only binaries")
+                                Spacer()
+                                Text("\(intel.count)").foregroundColor(.gray)
+                            }
+                        }
+                    }
+                    if let notes = (summary["notes"] as? [String]) ?? (summary["replacements"] as? [String]),
+                       !notes.isEmpty {
+                        NavigationLink {
+                            List(notes, id: \.self) { Text($0) }
+                                .navigationTitle("Conversion notes")
+                        } label: {
+                            HStack {
+                                Text("Conversion notes")
+                                Spacer()
+                                Text("\(notes.count)").foregroundColor(.gray)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Fenestra compatibility")
+                }
+            }
             Section {
                 HStack {
                     Text("lc.appSettings.bundleId".loc)

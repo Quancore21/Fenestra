@@ -210,9 +210,9 @@ typedef struct {
     const char *const *unresolvedFrameworks;
     size_t unresolvedCount;
 
-    // Add LC_RPATH if it is not already present.
-    bool addRPath;
-    const char *rpath;
+    // Add these LC_RPATH entries if not already present.
+    const char *const *addRPaths;
+    size_t addRPathCount;
 
     // Rewrite LC_ID_DYLIB.
     bool rewriteInstallName;

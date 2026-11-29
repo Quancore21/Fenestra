@@ -1,0 +1,59 @@
+name: Fenestra host tests
+
+on:
+  push:
+    paths:
+      - "LiveContainerSwiftUI/Fenestra/**"
+      - "Fenestra/Tests/**"
+      - "Fenestra/Shims/**"
+      - ".github/workflows/fenestra-tests.yml"
+  pull_request:
+    paths:
+      - "LiveContainerSwiftUI/Fenestra/**"
+      - "Fenestra/Tests/**"
+      - "Fenestra/Shims/**"
+      - ".github/workflows/fenestra-tests.yml"
+  workflow_dispatch:
+
+jobs:
+  macho-tests:
+    name: Mach-O analyser/patcher (Linux, no Apple SDK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -I LiveContainerSwiftUI/Fenestra \
+            LiveContainerSwiftUI/Fenestra/FNMachO.c \
+            Fenestra/Tests/test_macho.c -o "$RUNNER_TEMP/fn_test"
+          "$RUNNER_TEMP/fn_test"
+
+  shim-build:
+    name: AppKit shim compiles for iOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build shim frameworks
+        run: |
+          xcodebuild -version
+          bash Fenestra/Shims/build.sh "$RUNNER_TEMP/FenestraShims"
+          find "$RUNNER_TEMP/FenestraShims" -maxdepth 3 -type f -print
+
+  converter-integration:
+    name: Converter integration (macOS, synthetic arm64 bundle)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build a tiny arm64 macOS app and convert it
+        run: |
+          set -euo pipefail
+          TMP="$RUNNER_TEMP/fenestra-converter"
+          bash Fenestra/Tests/make_test_app.sh "$TMP/Test.app"
+          xcrun clang -fobjc-arc -framework Foundation \
+            -I LiveContainerSwiftUI/Fenestra \
+            LiveContainerSwiftUI/Fenestra/FNMacAppConverter.m \
+            LiveContainerSwiftUI/Fenestra/FNMachO.c \
+            Fenestra/Tests/test_converter.m \
+            -o "$TMP/test_converter"
+          "$TMP/test_converter" "$TMP/Test.app" "$TMP/Payload"

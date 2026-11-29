@@ -63,11 +63,17 @@ static bool fn_is_dylib_cmd(uint32_t cmd) {
 }
 
 static bool fn_is_optional_command(uint32_t cmd) {
-    // Linker/code-signing metadata that dyld does not need at runtime.
+    // Linker/code-signing metadata that dyld does not need at runtime, plus
+    // macOS process-startup commands that are meaningless (or harmful) in an
+    // iOS dylib.
     return cmd == FN_LC_SOURCE_VERSION ||
            cmd == FN_LC_LINKER_OPTION ||
            cmd == FN_LC_LINKER_OPTIMIZATION_HINT ||
-           cmd == FN_LC_DYLIB_CODE_SIGN_DRS;
+           cmd == FN_LC_DYLIB_CODE_SIGN_DRS ||
+           cmd == FN_LC_LOAD_DYLINKER ||
+           cmd == FN_LC_DYLD_ENVIRONMENT ||
+           cmd == FN_LC_UNIXTHREAD ||
+           cmd == FN_LC_NOTE;
 }
 
 const char *FNErrorString(FNError err) {
@@ -1250,13 +1256,16 @@ static FNError fn_build_command_table(const uint8_t *data,
         result->platformPatched++;
         *addedBuildVersion = true;
     }
-    if (opts->addRPath && opts->rpath && opts->rpath[0]) {
-        bool already = false;
-        for (size_t i = 0; i < m->rpathCount; i++) {
-            if (strcmp(m->rpaths[i].path, opts->rpath) == 0) { already = true; break; }
-        }
-        if (!already) {
-            FNError err = fn_append_rpath_command(cmds, opts->rpath);
+    if (opts->addRPaths && opts->addRPathCount) {
+        for (size_t r = 0; r < opts->addRPathCount; r++) {
+            const char *want = opts->addRPaths[r];
+            if (!want || !want[0]) continue;
+            bool already = false;
+            for (size_t i = 0; i < m->rpathCount; i++) {
+                if (strcmp(m->rpaths[i].path, want) == 0) { already = true; break; }
+            }
+            if (already) continue;
+            FNError err = fn_append_rpath_command(cmds, want);
             if (err != FN_OK) return err;
             result->rpathsAdded++;
             *addedRPath = true;

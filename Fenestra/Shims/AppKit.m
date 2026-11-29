@@ -8,6 +8,7 @@
 //
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#include <stdlib.h>
 
 #pragma mark - Constants / notifications
 
@@ -28,6 +29,16 @@ typedef NS_OPTIONS(NSUInteger, NSWindowStyleMask) {
 
 @class NSWindow;
 
+#pragma mark - NSResponder
+
+// Guest code sometimes subclasses NSResponder directly (app delegates, custom
+// controllers).  Provide the class so those subclasses can load.  NSView still
+// has to inherit UIView, so it is not an NSResponder at runtime.
+@interface NSResponder : UIResponder
+@end
+@implementation NSResponder
+@end
+
 #pragma mark - NSView
 
 @interface NSView : UIView
@@ -47,26 +58,80 @@ typedef NS_OPTIONS(NSUInteger, NSWindowStyleMask) {
 - (void)setFrameOrigin:(CGPoint)origin { CGRect f = self.frame; f.origin = origin; self.frame = f; }
 @end
 
+#pragma mark - NSView compatibility stubs
+
+@implementation NSView (FenestraExtras)
+- (void)display {}
+- (void)displayIfNeeded {}
+- (void)layoutSubtreeIfNeeded { [self layoutIfNeeded]; }
+- (BOOL)needsDisplay { return NO; }
+- (void)setNeedsDisplayInRect:(CGRect)rect { [self setNeedsDisplay]; }
+- (CGFloat)alphaValue { return self.alpha; }
+- (void)setAlphaValue:(CGFloat)value { self.alpha = value; }
+- (void)setPostsFrameChangedNotifications:(BOOL)flag {}
+- (BOOL)postsFrameChangedNotifications { return NO; }
+- (void)setPostsBoundsChangedNotifications:(BOOL)flag {}
+- (BOOL)postsBoundsChangedNotifications { return NO; }
+- (void)addTrackingArea:(id)area {}
+- (void)removeTrackingArea:(id)area {}
+- (void)updateTrackingAreas {}
+- (NSArray *)trackingAreas { return @[]; }
+- (id)enclosingScrollView { return nil; }
+- (void)scrollPoint:(CGPoint)point {}
+- (void)scrollRectToVisible:(CGRect)rect {}
+- (CGRect)visibleRect { return self.bounds; }
+- (void)setNextKeyView:(NSView *)view {}
+- (NSView *)nextKeyView { return nil; }
+- (void)setToolTip:(NSString *)toolTip {}
+- (NSString *)toolTip { return nil; }
+- (void)setMenu:(id)menu {}
+- (id)menu { return nil; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)setKeyboardFocusRingNeedsDisplayInRect:(CGRect)rect {}
+- (NSUInteger)focusRingType { return 0; }
+- (void)setFocusRingType:(NSUInteger)type {}
+- (void)viewDidMoveToWindow {}
+- (void)viewWillMoveToWindow:(id)window {}
+- (void)viewDidMoveToSuperview {}
+- (void)viewWillMoveToSuperview:(id)superview {}
+- (void)prepareForReuse {}
+- (CGSize)convertSize:(CGSize)size fromView:(NSView *)view { return size; }
+- (CGSize)convertSize:(CGSize)size toView:(NSView *)view { return size; }
+- (void)setWantsBestResolutionOpenGLSurface:(BOOL)flag {}
+- (BOOL)wantsBestResolutionOpenGLSurface { return NO; }
+- (void)setLayerContentsRedrawPolicy:(NSInteger)policy {}
+- (NSInteger)layerContentsRedrawPolicy { return 0; }
+- (void)setLayerContentsPlacement:(NSInteger)placement {}
+- (NSInteger)layerContentsPlacement { return 0; }
+@end
+
 #pragma mark - NSWindow
 
 @interface FNHostViewController : UIViewController
 @property (nonatomic, strong) UIView *content;
+@property (nonatomic, weak) NSWindow *fenestraWindow;
 @end
 @implementation FNHostViewController
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     self.content.frame = self.view.bounds;
-    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidResizeNotification object:nil];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidResizeNotification
+                                                     object:self.fenestraWindow];
 }
 @end
 
 static NSMutableArray *FNPendingWindows;   // windows ordered front before UIKit finished launching
 static BOOL FNLaunched = NO;
+static BOOL FNUIKitStarted = NO;
+static BOOL FNRunning = NO;
+static int FNArgc = 0;
+static char **FNArgv = NULL;
+static char *FNArgvFallback[] = { (char *)"Fenestra", NULL };
 
-@interface NSWindow : UIResponder
+@interface NSWindow : NSResponder
 @property (nonatomic, strong) NSView *contentView;
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, weak) id delegate;
@@ -96,16 +161,26 @@ static BOOL FNLaunched = NO;
 - (void)setContentView:(NSView *)v { _contentView = v; if (_uiWindow) [self fn_attach]; }
 - (BOOL)isVisible { return _uiWindow && !_uiWindow.hidden; }
 - (void)fn_attach {
-    UIWindowScene *scene = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
-        if ([s isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)s; break; }
-    if (!_uiWindow) _uiWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    FNHostViewController *vc = [FNHostViewController new];
-    vc.content = _contentView;
-    [vc.view addSubview:_contentView];
-    _contentView.frame = vc.view.bounds;
-    _contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _uiWindow.rootViewController = vc;
+    if (!_uiWindow) {
+        UIWindowScene *scene = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+            if ([s isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)s; break; }
+        _uiWindow = scene ? [[UIWindow alloc] initWithWindowScene:scene]
+                          : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        _uiWindow.rootViewController = [FNHostViewController new];
+    }
+    FNHostViewController *vc = (FNHostViewController *)_uiWindow.rootViewController;
+    vc.fenestraWindow = self;
+    if (vc.content != _contentView) {
+        [vc.content removeFromSuperview];
+        vc.content = _contentView;
+        if (_contentView) {
+            [vc.view addSubview:_contentView];
+            _contentView.frame = vc.view.bounds;
+            _contentView.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        }
+    }
     _uiWindow.hidden = NO;
     [_uiWindow makeKeyAndVisible];
 }
@@ -122,13 +197,121 @@ static BOOL FNLaunched = NO;
 - (CGRect)contentRectForFrameRect:(CGRect)frame { return frame; }
 @end
 
+#pragma mark - NSWindow compatibility stubs
+
+// Common window setup calls made by cross-platform hosts.  These are deliberate
+// no-ops (or UIKit mappings); they keep a simple app from crashing on an
+// unrecognized selector.  They do not turn AppKit into a complete framework.
+@implementation NSWindow (FenestraExtras)
+- (void)setStyleMask:(NSUInteger)mask {}
+- (NSUInteger)styleMask { return 0; }
+- (void)setOpaque:(BOOL)opaque {}
+- (BOOL)isOpaque { return YES; }
+- (void)setHasShadow:(BOOL)hasShadow {}
+- (BOOL)hasShadow { return YES; }
+- (void)setAlphaValue:(CGFloat)alpha { self.uiWindow.alpha = alpha; }
+- (CGFloat)alphaValue { return self.uiWindow ? self.uiWindow.alpha : 1.0; }
+- (CGSize)contentSize { return self.contentView.frame.size; }
+- (void)setContentSize:(CGSize)size {
+    CGRect f = self.frame; f.size = size; self.frame = f;
+}
+- (CGSize)minSize { return CGSizeZero; }
+- (void)setMinSize:(CGSize)size {}
+- (CGSize)maxSize { return CGSizeZero; }
+- (void)setMaxSize:(CGSize)size {}
+- (void)setContentMinSize:(CGSize)size {}
+- (void)setContentMaxSize:(CGSize)size {}
+- (void)setFrame:(CGRect)frame display:(BOOL)display animate:(BOOL)animate {
+    self.frame = frame;
+    if (display) [self display];
+}
+- (void)setFrameOrigin:(CGPoint)origin {
+    CGRect f = self.frame; f.origin = origin; self.frame = f;
+}
+- (void)setFrameTopLeftPoint:(CGPoint)point {
+    CGRect f = self.frame; f.origin = point; self.frame = f;
+}
+- (void)toggleFullScreen:(id)sender {}
+- (void)zoom:(id)sender {}
+- (BOOL)isZoomed { return NO; }
+- (void)miniaturize:(id)sender { self.uiWindow.hidden = YES; }
+- (void)deminiaturize:(id)sender { self.uiWindow.hidden = NO; }
+- (BOOL)isMiniaturized { return self.uiWindow.hidden; }
+- (void)invalidateShadow {}
+- (void)orderBack:(id)sender {}
+- (void)orderFrontRegardless { [self makeKeyAndOrderFront:nil]; }
+- (void)performClose:(id)sender { [self close]; }
+- (void)performMiniaturize:(id)sender { [self miniaturize:sender]; }
+- (void)performZoom:(id)sender { [self zoom:sender]; }
+- (CGFloat)backingScaleFactor { return UIScreen.mainScreen.scale; }
+- (void)layoutIfNeeded { [self.uiWindow.rootViewController.view layoutIfNeeded]; }
+- (void)display { [self.contentView setNeedsDisplay]; }
+- (void)displayIfNeeded {}
+- (void)update {}
+- (void)flushWindow {}
+- (void)setViewsNeedDisplay:(BOOL)flag {}
+- (BOOL)viewsNeedDisplay { return NO; }
+- (void)setAutodisplay:(BOOL)flag {}
+- (BOOL)isAutodisplay { return YES; }
+- (void)setContentBorderThickness:(CGFloat)thickness forEdge:(NSUInteger)edge {}
+- (void)setAutorecalculatesContentBorderThickness:(BOOL)flag forEdge:(NSUInteger)edge {}
+- (void)addChildWindow:(NSWindow *)child ordered:(NSInteger)order {}
+- (void)removeChildWindow:(NSWindow *)child {}
+- (NSArray *)childWindows { return @[]; }
+- (void)setParentWindow:(NSWindow *)parent {}
+- (NSWindow *)parentWindow { return nil; }
+- (void)setFrameAutosaveName:(NSString *)name {}
+- (BOOL)setFrameUsingName:(NSString *)name { return NO; }
+- (void)saveFrameUsingName:(NSString *)name {}
+- (void)setRepresentedURL:(NSURL *)url {}
+- (void)setDocumentEdited:(BOOL)flag {}
+- (BOOL)isDocumentEdited { return NO; }
+- (void)setMovable:(BOOL)flag {}
+- (BOOL)isMovable { return YES; }
+- (void)setMiniaturizable:(BOOL)flag {}
+- (void)setResizable:(BOOL)flag {}
+- (void)setClosable:(BOOL)flag {}
+- (void)setLevel:(NSInteger)level {}
+- (NSInteger)level { return 0; }
+- (void)setCollectionBehavior:(NSUInteger)behavior {}
+- (NSUInteger)collectionBehavior { return 0; }
+- (void)setTitlebarAppearsTransparent:(BOOL)flag {}
+- (BOOL)titlebarAppearsTransparent { return NO; }
+- (void)setTitleVisibility:(NSInteger)visibility {}
+- (NSInteger)titleVisibility { return 0; }
+- (void)setReleasedWhenClosed:(BOOL)flag {}
+- (BOOL)releasedWhenClosed { return NO; }
+- (void)setMovableByWindowBackground:(BOOL)flag {}
+- (void)setBackingType:(NSUInteger)type {}
+- (void)setSharingType:(NSUInteger)type {}
+- (void)setPreferredBackingLocation:(NSUInteger)location {}
+- (void)setOneShot:(BOOL)flag {}
+- (void)setBuffered:(BOOL)flag {}
+- (void)setDeferred:(BOOL)flag {}
+- (void)setRestorable:(BOOL)flag {}
+- (void)setContentAspectRatio:(CGSize)ratio {}
+- (void)setResizeIncrements:(CGSize)increments {}
+- (void)setHidesOnDeactivate:(BOOL)flag {}
+- (BOOL)hidesOnDeactivate { return NO; }
+- (void)setCanHide:(BOOL)flag {}
+- (BOOL)canHide { return YES; }
+- (void)setExcludedFromWindowsMenu:(BOOL)flag {}
+- (void)setToolbar:(id)toolbar {}
+- (id)toolbar { return nil; }
+- (void)setWindowController:(id)controller {}
+- (id)windowController { return nil; }
+- (void)setContentViewController:(id)controller {}
+- (id)contentViewController { return nil; }
+- (id)standardWindowButton:(NSInteger)button { return nil; }
+@end
+
 #pragma mark - NSApplication
 
 @interface FNAppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
 
-@interface NSApplication : UIResponder
+@interface NSApplication : NSResponder
 @property (nonatomic, weak) id delegate;
 @property (nonatomic, readonly) BOOL isRunning;
 + (NSApplication *)sharedApplication;
@@ -151,7 +334,12 @@ NSApplication *NSApp = nil;
 }
 - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)policy { return YES; }
 - (void)activateIgnoringOtherApps:(BOOL)flag {}
-- (void)finishLaunching { [self fn_didLaunch]; }
+- (void)finishLaunching {
+    // Do not create UIWindow objects before UIKit exists.  If the guest calls
+    // finishLaunching explicitly, the delegate callbacks are delivered from
+    // -run / FNAppDelegate once UIKit is actually up.
+    if (FNUIKitStarted || UIApplication.sharedApplication != nil) [self fn_didLaunch];
+}
 - (void)fn_didLaunch {
     if (FNLaunched) return;
     NSNotification *will = [NSNotification notificationWithName:NSApplicationWillFinishLaunchingNotification object:self];
@@ -166,28 +354,101 @@ NSApplication *NSApp = nil;
     [FNPendingWindows removeAllObjects];
 }
 - (void)run {
-    // Hands the process to UIKit exactly like an iOS app would; LiveContainer's bootstrap
-    // already provides the host UIApplication environment for this call.
-    @autoreleasepool { UIApplicationMain(0, NULL, nil, NSStringFromClass(FNAppDelegate.class)); }
+    // The guest's main() runs before any UIApplicationMain in this process, so
+    // normally we start UIKit here.  If UIKit is already running (live-process
+    // or a host that called UIApplicationMain itself), just drive the delegate
+    // and pump the run loop instead of starting a second UIApplication.
+    FNRunning = YES;
+    if (FNUIKitStarted || UIApplication.sharedApplication != nil) {
+        [self fn_didLaunch];
+        CFRunLoopRun();
+        FNRunning = NO;
+        return;
+    }
+    FNUIKitStarted = YES;
+    int argc = FNArgc > 0 ? FNArgc : 1;
+    char **argv = FNArgv ? FNArgv : FNArgvFallback;
+    @autoreleasepool {
+        UIApplicationMain(argc, argv, nil, NSStringFromClass(FNAppDelegate.class));
+    }
+    FNRunning = NO;
 }
-- (void)stop:(id)sender {}
+- (void)stop:(id)sender {
+    FNRunning = NO;
+    CFRunLoopStop(CFRunLoopGetMain());
+}
 - (void)terminate:(id)sender {
     id d = self.delegate;
     if ([d respondsToSelector:@selector(applicationWillTerminate:)])
         [d applicationWillTerminate:[NSNotification notificationWithName:NSApplicationWillTerminateNotification object:self]];
     exit(0);
 }
-- (BOOL)isRunning { return FNLaunched; }
+- (BOOL)isRunning { return FNRunning; }
+@end
+
+#pragma mark - NSApplication compatibility stubs
+
+@implementation NSApplication (FenestraExtras)
+- (void)setMainMenu:(id)menu {}
+- (id)mainMenu { return nil; }
+- (void)setWindowsMenu:(id)menu {}
+- (id)windowsMenu { return nil; }
+- (void)setServicesMenu:(id)menu {}
+- (id)servicesMenu { return nil; }
+- (void)setHelpMenu:(id)menu {}
+- (id)helpMenu { return nil; }
+- (void)setAppleMenu:(id)menu {}
+- (id)appleMenu { return nil; }
+- (void)setApplicationIconImage:(id)image {}
+- (id)applicationIconImage { return nil; }
+- (void)setDockTile:(id)tile {}
+- (id)dockTile { return nil; }
+- (void)setAboutPanelOptions:(id)options {}
+- (void)orderFrontStandardAboutPanel:(id)sender {}
+- (void)orderFrontStandardAboutPanelWithOptions:(id)options {}
+- (void)hide:(id)sender {}
+- (void)unhide:(id)sender {}
+- (void)hideOtherApplications:(id)sender {}
+- (void)unhideAllApplications:(id)sender {}
+- (void)arrangeInFront:(id)sender {}
+- (void)preventWindowOrdering {}
+- (void)discardEventsMatchingMask:(NSUInteger)mask beforeEvent:(id)event {}
+- (id)nextEventMatchingMask:(NSUInteger)mask untilDate:(NSDate *)date
+                     inMode:(NSString *)mode dequeue:(BOOL)dequeue { return nil; }
+- (void)sendEvent:(id)event {}
+- (void)postEvent:(id)event atStart:(BOOL)flag {}
+- (void)updateWindows {}
+- (void)setWindowsNeedUpdate:(BOOL)flag {}
+- (NSArray *)windows { return @[]; }
+- (NSWindow *)mainWindow { return nil; }
+- (NSWindow *)keyWindow { return nil; }
+- (NSWindow *)windowWithWindowNumber:(NSInteger)number { return nil; }
+- (NSWindow *)modalWindow { return nil; }
+- (NSInteger)beginModalSessionForWindow:(NSWindow *)window { return 0; }
+- (void)endModalSession:(NSInteger)session {}
+- (NSInteger)runModalForWindow:(NSWindow *)window { return 0; }
+- (void)stopModal {}
+- (void)abortModal {}
+- (NSInteger)runModalSession:(NSInteger)session { return 0; }
+- (void)deactivate {}
+- (BOOL)isActive { return YES; }
+- (BOOL)isHidden { return NO; }
+- (NSInteger)activationPolicy { return 0; }
 @end
 
 @implementation FNAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
-    [NSApp fn_didLaunch];
+    if (NSApp) [NSApp fn_didLaunch];
     return YES;
+}
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    if (NSApp) [NSApp fn_didLaunch];
 }
 @end
 
 int NSApplicationMain(int argc, const char *_Nonnull argv[_Nonnull]) {
+    FNArgc = argc;
+    FNArgv = (char **)argv;
     [NSApplication sharedApplication];
     [NSApp run];
     return 0;

@@ -599,23 +599,28 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
         let decompressProgress = Progress.discreteProgress(totalUnitCount: 100)
         installProgress.addChild(decompressProgress, withPendingUnitCount: 80)
-        let payloadPath = fm.temporaryDirectory.appendingPathComponent("Payload")
+        // Extract into a fresh directory so a stale .app from an earlier failed
+        // import can never be mistaken for the app in this archive.
+        let extractDir = fm.temporaryDirectory.appendingPathComponent("FenestraImport-\(UUID().uuidString)")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: extractDir) }
+        let payloadPath = extractDir.appendingPathComponent("Payload")
         if fm.fileExists(atPath: payloadPath.path) {
             try fm.removeItem(at: payloadPath)
         }
         
         // decompress
-        guard await decompress(url.path, fm.temporaryDirectory.path, decompressProgress) == 0 else {
+        guard await decompress(url.path, extractDir.path, decompressProgress) == 0 else {
             throw "lc.appList.urlFileIsNotIpaError".loc
         }
 
         // Fenestra: a zipped macOS .app has no Payload folder. Convert it into an iOS-style bundle.
         if !fm.fileExists(atPath: payloadPath.path) {
-            guard FNMacAppConverter.findMacAppBundle(inDirectory: fm.temporaryDirectory.path) != nil else {
+            guard FNMacAppConverter.findMacAppBundle(inDirectory: extractDir.path) != nil else {
                 throw "lc.appList.bundleNotFondError".loc
             }
             do {
-                try FNMacAppConverter.convertExtractedMacApp(inDirectory: fm.temporaryDirectory.path,
+                try FNMacAppConverter.convertExtractedMacApp(inDirectory: extractDir.path,
                                                              intoPayloadAt: payloadPath.path)
             } catch {
                 throw error.localizedDescription

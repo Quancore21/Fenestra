@@ -1,7 +1,25 @@
 //
 //  FNMacAppConverter.h
-//  Fenestra — turns an extracted macOS .app bundle into a flat iOS-style bundle
-//  that LiveContainer's normal patch/sign/launch pipeline can handle.
+//  Fenestra — turns an extracted macOS .app bundle into a hybrid bundle that
+//  LiveContainer's normal patch/sign/launch pipeline can handle.
+//
+//  The converted bundle keeps the original macOS layout under Contents/ and
+//  adds iOS-visible mirrors at the bundle root:
+//
+//      Name.app/
+//        Info.plist                 iOS-ified copy of Contents/Info.plist
+//        <CFBundleExecutable>       patched copy of Contents/MacOS/<exe>
+//        Resources -> Contents/Resources
+//        Frameworks/                real directory (moved from Contents/Frameworks)
+//        Contents/
+//          Info.plist               original macOS plist, untouched
+//          MacOS/<exe>              original executable, also patched
+//          Frameworks -> ../Frameworks
+//          Resources/, PlugIns/, XPCServices/, Helpers/, Library/ ... preserved
+//
+//  This keeps NSBundle, LCAppInfo (root Info.plist + root CFBundleExecutable),
+//  ZSign and the dlopen-based launch path happy, while the original macOS
+//  structure stays available to the guest app.
 //
 #import <Foundation/Foundation.h>
 
@@ -15,11 +33,12 @@ extern NSErrorDomain const FNMacAppConverterErrorDomain;
 + (BOOL)isMacAppBundleAtPath:(NSString *)path;
 
 /// First macOS .app found directly in `directory` or one level below it (zips often add a wrapper folder).
-+ (nullable NSString *)findMacAppBundleInDirectory:(NSString *)directory;
++ (NSString * _Nullable)findMacAppBundleInDirectory:(NSString *)directory;
 
 /// Convert `macAppPath` into `<payloadPath>/<Name>.app`. Creates `payloadPath`.
 /// Uses shim frameworks from `<main bundle>/Fenestra/Shims` and drop-in iOS library
 /// replacements (e.g. libSDL2-2.0.0.dylib) from `<main bundle>/Fenestra/Replacements`.
+/// Writes FNCompatibilityReport.json into the converted bundle.
 + (BOOL)convertMacAppAtPath:(NSString *)macAppPath
               intoPayloadAt:(NSString *)payloadPath
                       error:(NSError * _Nullable * _Nullable)error;
@@ -29,6 +48,9 @@ extern NSErrorDomain const FNMacAppConverterErrorDomain;
 + (BOOL)convertExtractedMacAppInDirectory:(NSString *)directory
                             intoPayloadAt:(NSString *)payloadPath
                                     error:(NSError * _Nullable * _Nullable)error;
+
+/// Parse FNCompatibilityReport.json of a previously converted bundle (nil if absent).
++ (nullable NSDictionary *)compatibilityReportForBundleAtPath:(NSString *)bundlePath;
 
 @end
 

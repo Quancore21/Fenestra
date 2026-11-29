@@ -168,6 +168,17 @@ static void tb_add_source_version(TB *b) {
     b->ncmds++;
 }
 
+static void tb_add_raw_command(TB *b, uint32_t cmd, uint32_t cmdsize) {
+    assert(cmdsize >= sizeof(fn_load_command));
+    assert(b->pos + cmdsize <= b->size);
+    fn_load_command *lc = (fn_load_command *)(b->buf + b->pos);
+    memset(lc, 0, cmdsize);
+    lc->cmd = cmd;
+    lc->cmdsize = cmdsize;
+    b->pos += cmdsize;
+    b->ncmds++;
+}
+
 static void tb_add_symtab(TB *b, uint32_t symoff, uint32_t nsyms,
                           uint32_t stroff, uint32_t strsize) {
     assert(b->pos + sizeof(fn_symtab_command) <= b->size);
@@ -407,8 +418,9 @@ static void test_analyze_and_patch(void) {
     const char *unresolved[] = { "OpenGL" };
     opts.unresolvedFrameworks = unresolved;
     opts.unresolvedCount = 1;
-    opts.addRPath = true;
-    opts.rpath = "@executable_path/Frameworks";
+    const char *addRPaths[] = { "@executable_path/Frameworks" };
+    opts.addRPaths = addRPaths;
+    opts.addRPathCount = 1;
 
     FNBuffer out;
     FNPatchResult result;
@@ -752,6 +764,36 @@ static void test_bad_inputs(void) {
     puts("  bad inputs: ok");
 }
 
+static void test_optional_commands_dropped(void) {
+    uint8_t storage[FILE_SIZE];
+    TB b;
+    tb_init(&b, storage, sizeof(storage), FN_CPU_TYPE_ARM64, FN_MH_EXECUTE, TEXT_OFF);
+    tb_add_main(&b, TEXT_OFF);
+    tb_add_raw_command(&b, FN_LC_LOAD_DYLINKER, 24);
+    tb_add_raw_command(&b, FN_LC_UNIXTHREAD, 24);
+    tb_add_source_version(&b);
+    tb_end(&b);
+
+    FNPatchOptions opts;
+    FNPatchOptionsInit(&opts);
+    assert(opts.dropOptionalCommands);
+    FNBuffer out;
+    FNPatchResult result;
+    FNError err = FNPatchThinMachO(storage, b.pos, &opts, &out, &result);
+    assert(err == FN_OK);
+    assert(result.commandsDropped == 3);
+
+    FNMachO m;
+    assert(FNMachOAnalyze(out.data, out.size, &m) == FN_OK);
+    assert(m.hasMain);
+    assert(!m.hasUnixThread);
+    assert(m.ncmds > 0);
+    FNMachOFree(&m);
+    FNBufferFree(&out);
+
+    puts("  optional commands dropped: ok");
+}
+
 int main(void) {
     puts("FNMachO host tests");
     test_paths();
@@ -762,6 +804,7 @@ int main(void) {
     test_chained_fixups();
     test_version_min_and_encryption();
     test_strip_signature();
+    test_optional_commands_dropped();
     test_bad_inputs();
     puts("FNMachO: all tests passed");
     return 0;
