@@ -105,10 +105,13 @@ arm64 build of the AppKit shim, and the macOS converter integration test.
 
 * **Implemented and built locally:** `FNMachO.c` and its host-side unit tests
   (Windows, clang / llvm-mingw 23.1.6). All 10 test groups pass.
-* **Implemented, not compiled in this environment:** `FNMacAppConverter.m`, `AppKit.m`,
-  Swift integration — no Xcode/iOS SDK was available on the development machine.
-* **Written, never executed:** the GitHub Actions workflows. They have not been run yet.
-* **Not tested on simulator or device:** launching a real macOS app. A green CI run is
+* **Green in CI (GitHub Actions):** all three `fenestra-tests` jobs — the Linux unit tests,
+  an iOS arm64 build of `AppKit.framework`, and the macOS converter integration test
+  (a synthetic arm64 `Test.app` converted end to end with the hybrid layout and report).
+  The full app also archives: `LiveContainer.ipa` and `LiveContainer+SideStore.ipa` are built
+  by `Xcode - Build` and published as a nightly release.
+* **Implemented, never compiled locally:** the ObjC/Swift parts were first compiled by CI.
+* **Not tested on simulator or device:** launching a real macOS app. A green CI build is
   **not** proof that anything works on an iPhone.
 * **Experimental:** the hybrid layout and the AppKit shim. Getting a real app to launch will
   very likely take several iterations.

@@ -100,13 +100,14 @@ build of `AppKit.framework`, and the macOS converter integration test.
 
 ## Honest status
 
-* **Implemented and built locally:** `FNMachO.c` and the host tests only
+* **Implemented and built locally:** `FNMachO.c` and the host tests
   (Windows, clang/llvm-mingw 23.1.6). All tests pass.
-* **Implemented but not compiled in this environment:** `FNMacAppConverter.m`, `AppKit.m`,
-  Swift integration. No Xcode/iOS SDK is available on this machine, so the ObjC/Swift parts
-  were never compiled.
-* **Written but never run:** the GitHub Actions workflow with the Linux tests, the shim build
-  and the macOS converter integration test. These jobs have not executed yet.
+* **Green in CI (GitHub Actions):** the Linux unit tests, the iOS arm64 build of
+  `AppKit.framework`, and the macOS converter integration test (a synthetic arm64 `Test.app`
+  converted end to end). The full app also builds in CI: `LiveContainer.ipa` and the SideStore
+  variant are archived and published as a nightly release.
+* **Implemented locally but first compiled by CI:** `FNMacAppConverter.m`, `AppKit.m`,
+  Swift integration — the development machine has no Xcode/iOS SDK.
 * **Not tested on simulator/device:** launching a real macOS app. CI success is not proof of
   anything running on an iPhone.
 * **Experimental:** the hybrid layout and the AppKit shim. The first launch of a real app will
