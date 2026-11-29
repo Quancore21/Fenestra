@@ -18,6 +18,7 @@
 //
 #import <Foundation/Foundation.h>
 #import "FNMacAppConverter.h"
+#import "FNMachO.h"
 
 #include <stdio.h>
 
@@ -27,6 +28,41 @@ static void check(BOOL condition, const char *message) {
     if (!condition) {
         fprintf(stderr, "FAIL: %s\n", message);
         gFailures++;
+    }
+}
+
+// Regression guard for the "@loader_path/../../../../var/mobile/.../tmp/
+// FenestraImport/..." device error: a rewritten load command may never point
+// outside the converted bundle.  Every dependency of every Mach-O in the
+// converted app must be bundle-relative (@rpath/@loader_path/
+// @executable_path) or a system path; anything referencing the conversion
+// machine (absolute paths, "..", tmp directories) fails the test.
+static void testNoEscapingDependencies(NSString *bundlePath) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDirectoryEnumerator *enum_ =
+        [fm enumeratorAtPath:bundlePath];
+    NSString *relPath;
+    while ((relPath = [enum_ nextObject]) != nil) {
+        NSString *full = [bundlePath stringByAppendingPathComponent:relPath];
+        FNMachO m;
+        FNBuffer owned;
+        FNError err = FNMachOAnalyzeFile(full.fileSystemRepresentation, &m, &owned);
+        if (err != FN_OK) { FNBufferFree(&owned); continue; }   // not a Mach-O
+        for (size_t i = 0; i < m.dylibCount; i++) {
+            const char *dep = m.dylibs[i].path;
+            if (!dep || !dep[0]) continue;
+            NSString *d = [NSString stringWithUTF8String:dep];
+            check(![d containsString:@"/var/"], "no dependency contains /var/");
+            check(![d containsString:@"/tmp/"], "no dependency contains /tmp/");
+            check(![d containsString:@"FenestraImport"],
+                  "no dependency references the temporary import directory");
+            check(![d containsString:@".."], "no dependency contains '..'");
+            check(([d hasPrefix:@"@rpath/"] || [d hasPrefix:@"@loader_path/"] ||
+                   [d hasPrefix:@"@executable_path/"] ||
+                   [d hasPrefix:@"/System/Library/"] || [d hasPrefix:@"/usr/lib/"]),
+                  "every dependency is bundle-relative or a system path");
+        }
+        FNBufferFree(&owned);
     }
 }
 
@@ -127,6 +163,10 @@ static void testGoodApp(NSString *source, NSString *payload) {
     // The preflight API itself agrees.
     check([FNMacAppConverter preflightBundleAtPath:dest] == nil,
           "preflightBundleAtPath returns nil for the good app");
+
+    // Regression guard: no rewritten dependency may point outside the bundle
+    // (the "/var/.../tmp/FenestraImport/..." class of load errors).
+    testNoEscapingDependencies(dest);
 }
 
 static void testBlockedApp(NSString *source, NSString *payload) {
@@ -164,6 +204,8 @@ static void testBlockedApp(NSString *source, NSString *payload) {
     check(preflight != nil, "preflightBundleAtPath reports the blocked app");
     check([preflight rangeOfString:@"IsMissing"].location != NSNotFound,
           "preflight message names the missing library");
+
+    testNoEscapingDependencies(dest);
 }
 
 int main(int argc, const char *argv[]) {

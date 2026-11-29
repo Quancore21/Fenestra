@@ -21,5 +21,8 @@ Test device: iPhone18,3, iOS 27.2.1 (JIT-less mode only since iOS 26).
 | Launch-failure journal `FNLaunchLog.txt` readable in the app settings | behaviour | device | not tested yet | — |
 | Unity-style layout (`Contents/MacOS` exe + `Contents/Frameworks/UnityPlayer.dylib` referenced via `@executable_path/../Frameworks`) | integration, conversion + preflight | CI | pass (run 46276241455, commit e1cdad0: converted, weakLinked=0, no missing-dep notes, preflight clean) / device: not tested | 2026-11-29 |
 | Blocking app (strong dep missing from bundle): preflight reports it, no weak-link | integration | CI | pass (run 46276241455, commit e1cdad0: canLaunch=NO, blocking problems name IsMissing) | 2026-11-29 |
+| Bundle-escape guard: no rewritten dependency contains /var/, /tmp/, FenestraImport or '..' | integration | CI (planned) / device (planned: the exact error class from the Baldi .ips) | pending CI | — |
+| Stub frameworks (Carbon/SecurityFoundation/OpenGL/Quartz) build for iOS arm64 from macOS .tbd | build only | CI (planned, shim-build job) | pending CI | — |
+| AudioUnit → AudioToolbox redirect resolves UnityPlayer.dylib's audio deps | behaviour | device | not tested yet | — |
 | Cocoa + Metal reference test app shows a window on device (M1) | behaviour | device | not started | — |
 | SDL2 game runs and is controllable (M2) | behaviour | device | not started | — |

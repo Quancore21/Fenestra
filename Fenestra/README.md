@@ -17,6 +17,7 @@ entitlements, app groups, signing, `.ipa`/`.tipa` installation) is not renamed.
 | Bundle converter | `LiveContainerSwiftUI/Fenestra/FNMacAppConverter.m/.h` | hybrid layout, symlink-preserving copy, shims, replacements, Info.plist, report |
 | Launch preflight | `FNMacAppConverter.m` + `LiveContainer/LCBootstrap.m` | blocking-problem report before launch, `dlopen_preflight` in the bootstrap, `FNLaunchLog.txt` journal |
 | AppKit shim | `Fenestra/Shims/AppKit.m` | NSApplication/NSWindow/NSView over UIKit, launch via UIApplicationMain |
+| Stub frameworks | `Fenestra/Shims/generate_stubs.py` + `build.sh` | Carbon/SecurityFoundation/OpenGL/Quartz generated in CI from macOS SDK `.tbd` files: every symbol logs `unimplemented` and returns 0; AudioUnit redirects to AudioToolbox |
 | `.zip` import | `LiveContainerSwiftUI/Views/AppList/LCAppListView.swift` | fresh extraction directory, converter hook when there is no `Payload/` |
 | Diagnostics | `LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift` | shows `FNCompatibilityReport.json`, blocking problems and the launch log |
 | Tests | `Fenestra/Tests/test_macho.c` | synthetic Mach-O files, no Apple SDK required |

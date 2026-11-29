@@ -111,7 +111,11 @@ arm64 build of the AppKit shim, and the macOS converter integration test.
   (missing *mandatory* libraries are never weak-linked; they are reported
   instead of crashing on a NULL symbol), a dyld-simulating preflight over the
   converted bundle, per-dependency path diagnostics, a `FNLaunchLog.txt` error
-  journal, and Unity-layout integration tests.
+  journal, Unity-layout integration tests, the bundle-escape guard for
+  rewritten load commands (no dependency may point outside the converted
+  bundle), AudioUnit→AudioToolbox redirection, and CI-generated stub
+  frameworks (Carbon, SecurityFoundation, OpenGL, Quartz) built from the
+  macOS SDK `.tbd` files.
 * **Green in CI (GitHub Actions):** all three `fenestra-tests` jobs for the
   previous converter version — the Linux unit tests, an iOS arm64 build of
   `AppKit.framework`, and the macOS converter integration test. The full app

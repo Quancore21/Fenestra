@@ -182,6 +182,18 @@ static NSString *FNRelativePath(NSString *fromDir, NSString *toPath) {
     return [parts componentsJoinedByString:@"/"];
 }
 
+// YES if a dyld path would escape the app bundle: absolute, or containing a
+// ".." component.  Such paths only work at the location where the conversion
+// ran and break after the bundle is installed (or move with the sandbox).
+static BOOL FNPathEscapesBundle(NSString *dyldPath) {
+    if (!dyldPath.length) return YES;
+    if ([dyldPath hasPrefix:@"/"]) return YES;
+    for (NSString *c in dyldPath.pathComponents) {
+        if ([c isEqualToString:@".."]) return YES;
+    }
+    return NO;
+}
+
 // "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 //   -> "/System/Library/Frameworks/Foundation.framework/Foundation"
 static NSString *FNFlatFrameworkPath(NSString *path) {
@@ -346,6 +358,18 @@ static BOOL FNPlanDependency(const char *dep,
     // 2. System libraries: normalize versioned paths, keep what iOS has.
     if ([depStr hasPrefix:@"/System/Library/"] || [depStr hasPrefix:@"/usr/lib/"]) {
         NSString *flat = isFramework ? FNFlatFrameworkPath(depStr) : depStr;
+
+        // AudioUnit exists on macOS only; its API lives in AudioToolbox on
+        // iOS (RemoteIO instead of DefaultOutput etc.).  Redirecting keeps
+        // audio-capable apps out of the stub-land entirely.
+        if (isFramework && [@(fwName) isEqualToString:@"AudioUnit"]) {
+            NSString *atb = @"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox";
+            if (FNDevicePathExists(atb, devCache)) {
+                *target = atb;
+                return YES;
+            }
+        }
+
         if (FNDevicePathExists(flat, devCache)) {
             if (![flat isEqualToString:depStr]) *target = flat;
             return YES;
@@ -442,6 +466,16 @@ static BOOL FNPlanDependency(const char *dep,
         }
     }
     if (!rel) rel = FNAppRelativeDyldPath(appRoot, mapped);
+    // A rewritten load command may never escape the bundle.  A path with a
+    // ".." component was computed against the machine that ran the
+    // conversion - e.g. the temporary import directory - and after the app
+    // is installed elsewhere it resolves to nothing (the classic
+    // "@loader_path/../../../var/mobile/.../tmp/FenestraImport/..." error).
+    // Absolute targets are equally broken after installation.  Both are
+    // replaced by the canonical bundle-relative form.
+    if (rel && FNPathEscapesBundle(rel)) {
+        rel = FNAppRelativeDyldPath(appRoot, mapped);
+    }
     NSLog(@"[Fenestra] %@: dep %@ -> abs=%@ mapped=%@ rel=%@%@",
           fileRel, depStr, abs, mapped, rel, depOriginallyWeak ? @" (weak)" : @"");
     if (rel) {

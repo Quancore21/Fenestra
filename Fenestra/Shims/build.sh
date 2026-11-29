@@ -33,4 +33,18 @@ PLIST
 
 # AppKit re-exports Foundation so that binaries that only link Cocoa still resolve NS* symbols.
 build_fw AppKit "$HERE/AppKit.m" -Xlinker -reexport_framework -Xlinker Foundation
+
+# Stub frameworks generated from the macOS SDK .tbd files (Carbon with all
+# sub-frameworks, SecurityFoundation, OpenGL, Quartz).  Every exported symbol
+# becomes a "log + return 0" stub or an empty ObjC class, so apps that link
+# macOS-only frameworks (Unity and friends) load instead of aborting with
+# "Library not loaded"; unimplemented symbols are logged at use time.
+# There is no compiler on the device - shims are built once, here.
+STUB_SRC="$(mktemp -d)"
+trap 'rm -rf "$STUB_SRC"' EXIT
+python3 "$HERE/generate_stubs.py" "$STUB_SRC"
+for NAME in Carbon SecurityFoundation OpenGL Quartz; do
+  build_fw "$NAME" "$STUB_SRC/$NAME.m" -Xlinker -reexport_framework -Xlinker Foundation
+done
+
 echo "built shims in $OUT"
