@@ -117,7 +117,10 @@ static NSString *FNMapOldLayoutToNew(NSString *appRoot, NSString *path) {
     NSString *contentsFw = [appRoot stringByAppendingPathComponent:@"Contents/Frameworks"];
     NSString *prefix = [contentsFw stringByAppendingString:@"/"];
     if ([path hasPrefix:prefix]) {
-        return [appRoot stringByAppendingPathComponent:[path substringFromIndex:prefix.length]];
+        // Contents/Frameworks moved to the root Frameworks directory.
+        return [appRoot stringByAppendingPathComponent:
+            [@"Frameworks" stringByAppendingPathComponent:
+                [path substringFromIndex:prefix.length]]];
     }
     return path;
 }
@@ -129,9 +132,18 @@ static NSString *FNOldLoaderDir(NSString *appRoot, NSString *fileInNewLayout) {
         ? [fileInNewLayout substringFromIndex:appRoot.length + 1] : @"";
     if (![rel hasPrefix:@"Contents/"]) {
         if ([rel hasPrefix:@"Frameworks/"]) {
-            return [appRoot stringByAppendingPathComponent:
-                [@"Contents/Frameworks/" stringByAppendingPathComponent:
-                     [rel substringFromIndex:@"Frameworks/".length]]];
+            // Old-layout directory of a binary that now lives in the root
+            // Frameworks directory:  Frameworks/Sub.framework/Sub  was
+            // Contents/Frameworks/Sub.framework,  Frameworks/Bar.dylib  was
+            // Contents/Frameworks.  @loader_path is a directory, so strip the
+            // binary's own name.
+            NSString *inner = [rel substringFromIndex:@"Frameworks/".length];
+            NSString *dir = inner.stringByDeletingLastPathComponent;
+            if (dir.length == 0) {
+                return [appRoot stringByAppendingPathComponent:@"Contents/Frameworks"];
+            }
+            return [[appRoot stringByAppendingPathComponent:@"Contents/Frameworks"]
+                stringByAppendingPathComponent:dir];
         }
         return [appRoot stringByAppendingPathComponent:@"Contents/MacOS"];
     }

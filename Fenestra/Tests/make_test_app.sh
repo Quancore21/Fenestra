@@ -44,7 +44,7 @@ int UnityPlayerVersion(void);
 int main(void) { return UnityPlayerVersion() == 42 ? 0 : 1; }
 EOF
 
-xcrun clang -arch arm64 -dynamiclib \
+xcrun clang -arch arm64 -dynamiclib -Wl,-headerpad_max_install_names \
   -install_name "@executable_path/../Frameworks/UnityPlayer.dylib" \
   -o "$APP/Contents/Frameworks/UnityPlayer.dylib" "$OUT/unityplayer.c"
 
@@ -67,7 +67,7 @@ cat > "$OUT/ismissing.c" <<'EOF'
 int MissingLibraryFunction(void) { return 7; }
 EOF
 
-xcrun clang -arch arm64 -dynamiclib \
+xcrun clang -arch arm64 -dynamiclib -Wl,-headerpad_max_install_names \
   -install_name "@rpath/IsMissing.dylib" \
   -o "$OUT/IsMissing.dylib" "$OUT/ismissing.c"
 
