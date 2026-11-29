@@ -869,7 +869,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
                         if (imp->weak) continue;
                         uint8_t ord = imp->ordinal;
                         if (ord == FN_SELF_LIBRARY_ORDINAL || ord >= FN_DYNAMIC_LOOKUP_ORDINAL) continue;
-                        const FNDylib *depLib = FNMachODylibForOrdinal(m, ord);
+                        const FNDylib *depLib = FNMachODylibForOrdinal(&m, ord);
                         if (!depLib) continue;
                         char depResolved[FN_MAX_PATH];
                         if (!FNResolveDyldPath(depLib->path, loaderDir.fileSystemRepresentation,
