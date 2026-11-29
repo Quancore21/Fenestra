@@ -231,10 +231,14 @@ def update_json_file_release_ss_lc(repo_url, json_file, latest_release, is_night
         response = requests.get(apps_json_url)
         response.raise_for_status()
         data = response.json()
-    except json.JSONDecodeError as e:
-        print(f"Error reading JSON file: {e}")
-        data = {"apps": []}
-        raise
+    except (requests.exceptions.RequestException, json.JSONDecodeError, ValueError) as e:
+        # First run on a fresh fork: the "1.0" release (or its apps_ss_lc.json
+        # asset) does not exist yet.  Start from the template shipped in the
+        # repository instead of failing the whole release job; the next
+        # release run updates the published asset normally.
+        print(f"Note: {e}; falling back to the local apps_ss_lc.json template")
+        with open("./.github/apps_ss_lc.json", "r") as file:
+            data = json.load(file)
 
     app = data["apps"][0]
 
