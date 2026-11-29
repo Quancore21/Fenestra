@@ -5,8 +5,7 @@
 //  Host-side unit tests for the portable Mach-O analyser/patcher.
 //
 //  Build (from Fenestra/Tests):
-//    cc -std=c11 -I../../LiveContainerSwiftUI/Fenestra \
-//       ../../LiveContainerSwiftUI/Fenestra/FNMachO.c test_macho.c -o fn_test
+//    cc -std=c11 -I../../LiveContainerSwiftUI/Fenestra ../../LiveContainerSwiftUI/Fenestra/FNMachO.c test_macho.c -o fn_test
 //    ./fn_test
 //
 //  The test builds synthetic arm64 Mach-O files in memory; it does not need
