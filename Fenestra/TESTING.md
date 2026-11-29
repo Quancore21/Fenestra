@@ -19,7 +19,7 @@ Test device: iPhone18,3, iOS 27.2.1 (JIT-less mode only since iOS 26).
 | Preflight refusal with a clear error instead of SIGKILL | behaviour | device | not tested yet | — |
 | `dlopen_preflight` system-library detection on device | behaviour | device | not tested yet (expected: false "unresolved" list shrinks to genuinely missing libs) | — |
 | Launch-failure journal `FNLaunchLog.txt` readable in the app settings | behaviour | device | not tested yet | — |
-| Unity-style layout (`Contents/MacOS` exe + `Contents/Frameworks/UnityPlayer.dylib` referenced via `@executable_path/../Frameworks`) | integration, conversion + preflight | CI (planned) / device (not tested) | pending CI | — |
-| Blocking app (strong dep missing from bundle): preflight reports it, no weak-link | integration | CI (planned) | pending CI | — |
+| Unity-style layout (`Contents/MacOS` exe + `Contents/Frameworks/UnityPlayer.dylib` referenced via `@executable_path/../Frameworks`) | integration, conversion + preflight | CI | pass (run 46276241455, commit e1cdad0: converted, weakLinked=0, no missing-dep notes, preflight clean) / device: not tested | 2026-11-29 |
+| Blocking app (strong dep missing from bundle): preflight reports it, no weak-link | integration | CI | pass (run 46276241455, commit e1cdad0: canLaunch=NO, blocking problems name IsMissing) | 2026-11-29 |
 | Cocoa + Metal reference test app shows a window on device (M1) | behaviour | device | not started | — |
 | SDL2 game runs and is controllable (M2) | behaviour | device | not started | — |
