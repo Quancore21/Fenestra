@@ -1,5 +1,5 @@
-name: LiveContainer UI / Extension Bug Report
-description: Report a bug when using LiveContainer's own UI or extension.
+name: Fenestra UI / Extension Bug Report
+description: Report a bug when using Fenestra's own UI or extension.
 title: "[BUG] "
 labels: ["bug"]
 body:
@@ -26,17 +26,17 @@ body:
   - type: input
     id: app-version
     attributes:
-      label: What version of LiveContainer and iOS are you using?
-      description: To retrieve LiveContainer version, go to LiveContainer settings, then scroll to the bottom of the page.
+      label: What version of Fenestra and iOS are you using?
+      description: To retrieve Fenestra version, go to Fenestra settings, then scroll to the bottom of the page.
     validations:
       required: true
   - type: checkboxes
     attributes:
       label: Verify steps
       options:
-        - label: I downloaded LiveContainer from releases / actions section or LiveContainer's AltStore source.
-        - label: I have the latest LiveContainer.
-        - label: I installed LiveContainer through AltStore/SideStore/Impactor/iloader/TrollStore or I'm confident that I signed LiveContainer correctly with all required entitlements.
+        - label: I downloaded Fenestra from releases / actions section or Fenestra's AltStore source.
+        - label: I have the latest Fenestra.
+        - label: I installed Fenestra through AltStore/SideStore/Impactor/iloader/TrollStore or I'm confident that I signed Fenestra correctly with all required entitlements.
     validations:
       required: true
   - type: textarea

@@ -1,83 +1,82 @@
-# Fenestra — запуск macOS-приложений на iOS/iPadOS
+# Fenestra — running macOS apps on iOS/iPadOS
 
-Fenestra — это форк LiveContainer, который добавляет слой совместимости с macOS.
-Оригинальный `.app`-бандл (Apple Silicon, arm64) распаковывается, перестраивается в
-гибридный iOS-бандл, а его Mach-O-файлы переписываются так, чтобы их можно было
-загрузить в процессе LiveContainer. Никакого стриминга, облака, macOS-VM или
-Windows-хоста: приложение исполняется на устройстве.
+Fenestra is a LiveContainer fork that adds a macOS compatibility layer. An original `.app`
+bundle (Apple Silicon, arm64) is extracted, rebuilt into a hybrid iOS bundle, and its Mach-O
+files are rewritten so they can be loaded inside the LiveContainer process. No streaming, no
+cloud, no macOS VM, no Windows host: the app executes on the device.
 
-Название «Fenestra» — продуктовое. Идентичность хоста LiveContainer (bundle id,
-entitlements, app groups, подпись, установка `.ipa`/`.tipa`) не переименовывается.
+The name "Fenestra" is a product name only. LiveContainer's host identity (bundle id,
+entitlements, app groups, signing, `.ipa`/`.tipa` installation) is not renamed.
 
-## Что уже реализовано
+## Components
 
-| Компонент | Файл | Назначение |
+| Component | File | Purpose |
 |---|---|---|
-| Разбор и патч Mach-O | `LiveContainerSwiftUI/Fenestra/FNMachO.c/.h` | fat/thin, load commands, dylib/rpath, symtab и chained fixups, encryption/code-signature, arm64-срез, перепаковка команд, rewrite/weak-link/rpath/install-name |
-| Переносимые ABI-структуры | `LiveContainerSwiftUI/Fenestra/FNCompat.h` | Mach-O/Darwin-константы без macOS SDK |
-| Конвертер бандла | `LiveContainerSwiftUI/Fenestra/FNMacAppConverter.m/.h` | гибридная раскладка, копирование с symlink’ами, шимы, замены, Info.plist, отчёт |
-| Шим AppKit | `Fenestra/Shims/AppKit.m` | NSApplication/NSWindow/NSView поверх UIKit, запуск через UIApplicationMain |
-| Импорт `.zip` | `LiveContainerSwiftUI/Views/AppList/LCAppListView.swift` | свежий каталог распаковки, вызов конвертера при отсутствии `Payload/` |
-| Диагностика | `LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift` | показывает `FNCompatibilityReport.json` |
-| Тесты | `Fenestra/Tests/test_macho.c` | синтетические Mach-O, без Apple SDK |
+| Mach-O parsing & patching | `LiveContainerSwiftUI/Fenestra/FNMachO.c/.h` | fat/thin, load commands, dylib/rpath, symtab & chained fixups, encryption/code-signature, arm64 slice, command repacking, rewrite/weak-link/rpath/install-name |
+| Portable ABI structs | `LiveContainerSwiftUI/Fenestra/FNCompat.h` | Mach-O/Darwin constants without the macOS SDK |
+| Bundle converter | `LiveContainerSwiftUI/Fenestra/FNMacAppConverter.m/.h` | hybrid layout, symlink-preserving copy, shims, replacements, Info.plist, report |
+| AppKit shim | `Fenestra/Shims/AppKit.m` | NSApplication/NSWindow/NSView over UIKit, launch via UIApplicationMain |
+| `.zip` import | `LiveContainerSwiftUI/Views/AppList/LCAppListView.swift` | fresh extraction directory, converter hook when there is no `Payload/` |
+| Diagnostics | `LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift` | shows `FNCompatibilityReport.json` |
+| Tests | `Fenestra/Tests/test_macho.c` | synthetic Mach-O files, no Apple SDK required |
 
-## Гибридная раскладка
+## Hybrid layout
 
 ```
 Name.app/
-  Info.plist                 ← iOS-версия Contents/Info.plist
-  Name                       ← пропатченная копия Contents/MacOS/Name
+  Info.plist                 ← iOS version of Contents/Info.plist
+  Name                       ← patched copy of Contents/MacOS/Name
   Resources -> Contents/Resources
-  Frameworks/                ← настоящий каталог (перенесён из Contents/Frameworks)
+  Frameworks/                ← real directory (moved from Contents/Frameworks)
   Contents/
-    Info.plist               ← оригинальный macOS-plist
-    MacOS/Name               ← оригинальный executable (тоже патчится)
+    Info.plist               ← original macOS plist
+    MacOS/Name               ← original executable (also patched)
     Frameworks -> ../Frameworks
     Resources/, PlugIns/, XPCServices/, Helpers/, Library/ ...
   FNCompatibilityReport.json
 ```
 
-Такая схема сохраняет оба контракта:
+This satisfies both contracts at once:
 
-* `NSBundle.executablePath` и `LCBootstrap` видят executable в корне бандла;
-* `LCAppInfo` и ZSign видят `<app>/<CFBundleExecutable>` и корневой `Info.plist`;
-* оригинальная macOS-структура остаётся доступной гостевому приложению.
+* `NSBundle.executablePath` and `LCBootstrap` see the executable at the bundle root;
+* `LCAppInfo` and ZSign see `<app>/<CFBundleExecutable>` and a root `Info.plist`;
+* the original macOS structure remains available to the guest app.
 
-## Что происходит при импорте
+## What happens on import
 
-1. `.zip` распаковывается в уникальный временный каталог (старые `.app` не мешают).
-2. Если `Payload/` нет, ищется macOS `.app` (в корне или на один уровень ниже).
-3. `FNMacAppConverter` копирует `Contents/` с сохранением symlink’ов, переносит
-   `Contents/Frameworks` в корень и ставит обратную ссылку.
-4. Устанавливаются шимы из `<LiveContainer.app>/Fenestra/Shims` и замены из
-   `Fenestra/Replacements` (например, iOS-сборка SDL2).
-5. Каждый Mach-O (кроме шимов) анализируется и патчится:
-   * платформа macOS → iOS, minimumOS 15.0;
-   * зависимости AppKit/Cocoa → `@rpath/AppKit.framework/AppKit`;
-   * системные фреймворки нормализуются к путям, существующим на устройстве;
-   * отсутствующие macOS-only фреймворки weak-link’аются;
-   * встроенные зависимости → `@rpath/Foo.framework/Foo` или `@loader_path/...`;
-   * добавляются rpath’ы для корневого executable и `Contents/MacOS`;
-   * install name встроенных framework’ов приводится к `@rpath/...`.
-6. Пишется iOS-овый `Info.plist` и `FNCompatibilityReport.json`.
-7. Дальше работает штатный конвейер LiveContainer: `LCPatchExecSlice`,
-   TweakLoader, ZSign, JIT/StikDebug, запуск `main()`.
+1. The `.zip` is extracted into a unique temporary directory (stale `.app`s can't interfere).
+2. If there is no `Payload/`, a macOS `.app` is located (at the root or one level down).
+3. `FNMacAppConverter` copies `Contents/` preserving symlinks, moves `Contents/Frameworks`
+   to the bundle root and adds the symlink back.
+4. Shims from `<LiveContainer.app>/Fenestra/Shims` and replacements from `Fenestra/Replacements`
+   (e.g. an iOS build of SDL2) are installed.
+5. Every Mach-O (except shims) is analysed and patched:
+   * platform macOS → iOS, minimumOS 15.0;
+   * AppKit/Cocoa dependencies → `@rpath/AppKit.framework/AppKit`;
+   * system frameworks are normalised to paths that exist on the device;
+   * missing macOS-only frameworks are weak-linked;
+   * embedded dependencies → `@rpath/Foo.framework/Foo` or `@loader_path/...`;
+   * rpaths for the root executable and `Contents/MacOS` are added;
+   * install names of embedded frameworks are normalised to `@rpath/...`.
+6. The iOS `Info.plist` and `FNCompatibilityReport.json` are written.
+7. The standard LiveContainer pipeline takes over: `LCPatchExecSlice`, TweakLoader, ZSign,
+   JIT/StikDebug, `main()`.
 
-## Сборка
+## Building
 
-Нужен Mac или GitHub Actions (macOS runner) с Xcode и iOS SDK.
+A Mac or GitHub Actions (macOS runner) with Xcode and the iOS SDK is required.
 
 ```sh
-# обычная сборка LiveContainer
+# standard LiveContainer build
 xcodebuild archive -scheme LiveContainer -sdk iphoneos -arch arm64
 
-# шимы (CI делает это автоматически в .github/build_github.sh)
+# shim frameworks (CI does this automatically in .github/build_github.sh)
 bash Fenestra/Shims/build.sh "$PATH_TO_LiveContainer.app/Fenestra/Shims"
 ```
 
-## Тесты
+## Tests
 
-Host-side тесты не требуют Xcode и macOS SDK:
+Host-side tests need no Xcode or macOS SDK:
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wno-unused-parameter \
@@ -87,58 +86,54 @@ cc -std=c11 -Wall -Wextra -Wno-unused-parameter \
 ./fn_test
 ```
 
-Проверяются: path-хелперы, анализ и патч, prefix-rewrite, нехватка места в
-load-command-таблице, fat-срезы и файловый I/O, chained fixups, version-min и
-encryption, удаление подписи, отбрасывание macOS-only load commands, битые входы.
+Covered: path helpers, analysis & patching, prefix rewrite, load-command table overflow,
+fat slices & file I/O, chained fixups, version-min & encryption, signature removal, dropping
+of macOS-only load commands, bad inputs.
 
-Для конвертера есть отдельный macOS-интеграционный тест
-`Fenestra/Tests/test_converter.m`: CI создаёт синтетический `Test.app` с
-настоящим arm64-бинарником, конвертирует его и проверяет гибридную раскладку,
-root `Info.plist`, symlink’и, `FNCompatibilityReport.json` и отчёт о патче.
-Он требует macOS SDK, поэтому не запускался на этой Windows-машине.
+The converter additionally has a macOS integration test, `Fenestra/Tests/test_converter.m`:
+CI builds a synthetic `Test.app` with a real arm64 binary, converts it and verifies the hybrid
+layout, root `Info.plist`, symlinks, `FNCompatibilityReport.json` and the patch report.
+It requires the macOS SDK, so it has not been run on the Windows development machine.
 
-В `.github/workflows/fenestra-tests.yml` три job’а: Linux-тест `FNMachO`,
-сборка `AppKit.framework` под iOS arm64 и macOS-интеграционный тест конвертера.
+`.github/workflows/fenestra-tests.yml` has three jobs: the Linux `FNMachO` test, an iOS arm64
+build of `AppKit.framework`, and the macOS converter integration test.
 
-## Честный статус
+## Honest status
 
-* **Реализовано и собрано локально:** только `FNMachO.c` и host-тесты
-  (Windows, clang/llvm-mingw 23.1.6). Все тесты проходят.
-* **Реализовано, но не собрано в этой среде:** `FNMacAppConverter.m`,
-  `AppKit.m`, Swift-интеграция. На этой машине нет Xcode/iOS SDK, поэтому
-  ObjC/Swift-части не компилировались.
-* **Написано, но не запускалось:** GitHub Actions workflow с Linux-тестами,
-  сборкой шима и macOS-интеграционным тестом конвертера. Локально эти job’ы
-  не выполнялись.
-* **Не проверено на симуляторе/устройстве:** запуск реального macOS-приложения.
-  CI-успех не считается доказательством запуска на iPhone.
-* **Экспериментально:** гибридная раскладка и шим AppKit. Первый запуск
-  реального приложения, скорее всего, потребует нескольких итераций.
+* **Implemented and built locally:** `FNMachO.c` and the host tests only
+  (Windows, clang/llvm-mingw 23.1.6). All tests pass.
+* **Implemented but not compiled in this environment:** `FNMacAppConverter.m`, `AppKit.m`,
+  Swift integration. No Xcode/iOS SDK is available on this machine, so the ObjC/Swift parts
+  were never compiled.
+* **Written but never run:** the GitHub Actions workflow with the Linux tests, the shim build
+  and the macOS converter integration test. These jobs have not executed yet.
+* **Not tested on simulator/device:** launching a real macOS app. CI success is not proof of
+  anything running on an iPhone.
+* **Experimental:** the hybrid layout and the AppKit shim. The first launch of a real app will
+  most likely require several iterations.
 
-## Ограничения
+## Limitations
 
-* Только arm64 (Apple Silicon). Intel-only бинарники отклоняются.
-* Зашифрованный (FairPlay) main executable не поддерживается.
-* `.pkg`, DMG и установщики — вне области.
-* Шим AppKit покрывает только базовые NSApplication/NSWindow/NSView. Приложения,
-  которые наследуются от классов AppKit и добавляют ivar’ы, могут пострадать от
-  ABI-несовместимости: layout суперкласса в шиме не совпадает с настоящим AppKit.
-  Для игр предпочтительны iOS-сборки SDL2/GLFW/OpenAL в `Fenestra/Replacements`.
-* Нет поддержки `.nib`/`.xib`, Carbon, AppKit-контролов (NSTableView, NSButton и т.п.),
-  десктопного OpenGL, macOS app extensions и `.icns`-иконок.
-* iOS-лимиты памяти (jetsam), отсутствие некоторых macOS-фреймворков и
-  несовместимые символы остаются.
-* Подпись и установка выполняются штатными средствами LiveContainer; Fenestra
-  не меняет bundle id, entitlements, app groups и механизм подписи.
+* arm64 (Apple Silicon) only. Intel-only binaries are rejected.
+* Encrypted (FairPlay) main executables are not supported.
+* `.pkg`, DMG and installers are out of scope.
+* The AppKit shim covers only basic NSApplication/NSWindow/NSView. Apps that subclass AppKit
+  classes and add ivars can hit Objective-C ABI mismatches: the shim's superclass layout does
+  not match real AppKit. Games are better served by iOS builds of SDL2/GLFW/OpenAL in
+  `Fenestra/Replacements`.
+* No support for `.nib`/`.xib`, Carbon, AppKit controls (NSTableView, NSButton, etc.), desktop
+  OpenGL, macOS app extensions, or `.icns` icons.
+* iOS memory limits (jetsam), missing macOS frameworks and incompatible symbols remain.
+* Signing and installation use LiveContainer's standard tooling; Fenestra does not change
+  bundle IDs, entitlements, app groups or signing.
 
-## Следующие задачи
+## Next steps
 
-1. Собрать проект в CI на macOS и исправить ошибки компиляции ObjC/Swift.
-2. Проверить на устройстве простое arm64-приложение (например, SDL2-игру с
-   iOS-заменой SDL2) и собрать отчёт о первом запуске.
-3. Расширить AppKit-шим по реальным missing symbols из `Fenestra/tools/missing_symbols.sh`.
-4. Добавить конвертацию иконок `.icns` → PNG и `CFBundleIcons`.
-5. Поддержать helper-процессы/PlugIns или явно отклонять их с диагностикой
-   (сейчас они сохраняются, но не запускаются).
-6. Прогнать `Fenestra/Tests/test_converter.m` на macOS CI и исправить найденные
-   ошибки конвертера.
+1. Build the project on macOS CI and fix the ObjC/Swift compile errors.
+2. Launch a simple arm64 app on a device (e.g. an SDL2 game with an iOS SDL2 replacement)
+   and write up the first-launch report.
+3. Extend the AppKit shim based on real missing symbols from `Fenestra/tools/missing_symbols.sh`.
+4. Convert `.icns` icons → PNG and generate `CFBundleIcons`.
+5. Support helper processes/PlugIns or reject them explicitly with diagnostics
+   (they are currently preserved but cannot be launched).
+6. Run `Fenestra/Tests/test_converter.m` on macOS CI and fix the converter bugs it finds.
