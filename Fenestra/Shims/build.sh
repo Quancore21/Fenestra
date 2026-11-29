@@ -22,6 +22,7 @@ build_fw () {   # name  [source files...]  [extra linker flags...]
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>$NAME</string>
 <key>CFBundleIdentifier</key><string>app.fenestra.shim.$NAME</string>
+<key>FenestraShim</key><true/>
 <key>CFBundlePackageType</key><string>FMWK</string>
 <key>CFBundleName</key><string>$NAME</string>
 <key>CFBundleVersion</key><string>1</string>
@@ -41,7 +42,7 @@ PLIST
 # device - shims are built once, here.
 STUB_SRC="$(mktemp -d)"
 trap 'rm -rf "$STUB_SRC"' EXIT
-python3 "$HERE/generate_stubs.py" "$STUB_SRC" --appkit-source "$HERE/AppKit.m"
+python3 "$HERE/generate_stubs.py" "$STUB_SRC" --appkit-source "$HERE/AppKit.m" --overlays "$OUT"
 for NAME in Carbon SecurityFoundation OpenGL Quartz; do
   build_fw "$NAME" "$STUB_SRC/$NAME.m" -Xlinker -reexport_framework -Xlinker Foundation
 done
@@ -52,5 +53,14 @@ done
 # the generator (duplicate class symbols are a link error).
 build_fw AppKit "$HERE/AppKit.m" "$STUB_SRC/AppKitStubs.m" \
     -Xlinker -reexport_framework -Xlinker Foundation
+
+# Overlay frameworks for system frameworks iOS ships in a TRIMMED form
+# (macOS exports more symbols than iOS).  The overlay re-exports the real
+# iOS framework (so every symbol the device has keeps working) and adds
+# stubs for exactly the macOS-only symbols (the macOS-minus-iOS tbd diff).
+# The converter rewrites dependencies from /System/Library/... to these,
+# which is the only way to make such symbols resolvable at all.
+build_fw Security "$STUB_SRC/SecurityOverlay.m" \
+    -Xlinker -reexport_framework -Xlinker Security
 
 echo "built shims in $OUT"

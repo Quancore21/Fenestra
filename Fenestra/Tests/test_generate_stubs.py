@@ -112,6 +112,41 @@ def main():
         check("_$sSwiftMangledName3fooL" in src,
               "skipped names are listed in a comment")
 
+        # Overlay diff: synthetic macOS and iOS SDK trees.  Security exists on
+        # both, but the macOS tbd exports more (the kSecOID* certificate OID
+        # constants are the real-world instance from the Baldi device log).
+        mac_sdk = os.path.join(tmp, "MacOSX.sdk")
+        ios_sdk = os.path.join(tmp, "iPhoneOS.sdk")
+        for sdk, syms in ((mac_sdk, ["_SecTrustEvaluate", "_kSecOIDX509V1IssuerName",
+                                     "_kSecOIDX509V1SerialNumber"]),
+                          (ios_sdk, ["_SecTrustEvaluate"])):
+            fwdir = os.path.join(sdk, "System", "Library", "Frameworks",
+                                 "Security.framework")
+            os.makedirs(fwdir)
+            with open(os.path.join(fwdir, "Security.tbd"), "w") as f:
+                f.write("--- !tapi-tbd-v3\narchs: [ arm64 ]\nexports:\n"
+                        "  - archs: [ arm64 ]\n"
+                        "    symbols:         [ "
+                        + ", ".join(syms) + " ]\n"
+                        "    objc-classes: []\n")
+        missing_syms, missing_classes = gs.overlay_diff(mac_sdk, ios_sdk, "Security")
+        check(missing_syms is not None, "overlay diff found the tbd pair")
+        if missing_syms is not None:
+            check(missing_syms == {"_kSecOIDX509V1IssuerName",
+                                   "_kSecOIDX509V1SerialNumber"},
+                  f"overlay diff = macOS minus iOS (got {sorted(missing_syms)})")
+
+        # Missing iOS tbd -> (None, None), no overlay possible.
+        missing2, _ = gs.overlay_diff(mac_sdk, os.path.join(tmp, "empty"), "Security")
+        check(missing2 is None, "diff without an iOS tbd reports None")
+
+        # Overlay emission compiles to the expected shapes.
+        osrc = gs.emit_source("Security (iOS overlay)", missing_syms, set())
+        check('CFStringRef const kSecOIDX509V1IssuerName = CFSTR(' in osrc,
+              "overlay emits the macOS-only constant as a real CFStringRef")
+        check("SecTrustEvaluate" not in osrc,
+              "overlay does not stub symbols the iOS framework already has")
+
     if failures == 0:
         print("generate_stubs parser test passed")
     return 0 if failures == 0 else 1

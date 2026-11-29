@@ -93,7 +93,8 @@ struct LCAppSettingsView: View {
                                 Text("\(blocking.count)").foregroundColor(.red)
                             }
                         }
-                    } else if let missing = summary["missingSymbolCount"] as? Int, missing > 0 {
+                    }
+                    if let missing = summary["missingSymbolCount"] as? Int, missing > 0 {
                         NavigationLink {
                             FenestraSymbolGapsView(report: report)
                         } label: {
@@ -103,7 +104,10 @@ struct LCAppSettingsView: View {
                                 Text("\(missing)").foregroundColor(.orange)
                             }
                         }
-                    } else {
+                    }
+                    let blockingList = summary["blockingProblems"] as? [String] ?? []
+                    let missingCount = summary["missingSymbolCount"] as? Int ?? 0
+                    if blockingList.isEmpty && missingCount == 0 {
                         HStack {
                             Text("Preflight")
                             Spacer()
@@ -1044,7 +1048,7 @@ struct FenestraSymbolGapsView: View {
 
     var body: some View {
         List {
-            ForEach(gaps, id: \.library) { gap in
+            ForEach(Array(gaps.enumerated()), id: \.offset) { _, gap in
                 Section {
                     ForEach(gap.symbols, id: \.self) { sym in
                         Text(sym)

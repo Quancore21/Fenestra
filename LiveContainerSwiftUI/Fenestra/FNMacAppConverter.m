@@ -854,6 +854,52 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
     return [set containsObject:[@"_" stringByAppendingString:name]];
 }
 
+/// FenestraOverlayManifest.json (built in CI next to the shim frameworks):
+/// for frameworks iOS ships in a trimmed form, the macOS-only symbol list -
+/// the macOS-minus-iOS SDK .tbd diff.  The preflight uses it to report, up
+/// front and per library, which of the app's imports iOS cannot bind at all
+/// (dyld names only the first one per launch).  Returns @{frameworkName:
+/// @{symbols: NSSet, missingClasses: ...}} or {} when unavailable (older
+/// builds, host tests).
++ (NSDictionary<NSString *, NSDictionary *> *)FNOverlayManifest {
+    static NSDictionary<NSString *, NSDictionary *> *manifest;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [[[NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:@"Fenestra"]
+            stringByAppendingPathComponent:@"Shims"]
+            stringByAppendingPathComponent:@"FenestraOverlayManifest.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        NSDictionary *root = data
+            ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]
+            : nil;
+        if ([root isKindOfClass:NSDictionary.class] &&
+            [root[@"frameworks"] isKindOfClass:NSDictionary.class]) {
+            manifest = root[@"frameworks"];
+        } else {
+            manifest = @{};
+        }
+    });
+    return manifest;
+}
+
+/// NSSet of the macOS-only symbol names for a trimmed system framework
+/// (manifest-cached), or nil when the framework is not in the manifest.
++ (NSSet<NSString *> *)FNMissingSystemSymbolsForFramework:(NSString *)fwName
+                                                  cache:(NSMutableDictionary<NSString *, NSSet<NSString *> *> *)cache {
+    NSSet<NSString *> *set = cache[fwName];
+    if (!set) {
+        NSDictionary *entry = [self FNOverlayManifest][fwName];
+        if ([entry[@"missingSymbols"] isKindOfClass:NSArray.class]) {
+            set = [NSSet setWithArray:entry[@"missingSymbols"]];
+        } else {
+            set = [NSSet set];
+        }
+        cache[fwName] = set;
+    }
+    return set.count ? set : nil;
+}
+
 /// Simulate what dyld will do when loading this converted bundle: every
 /// mandatory dependency of every Mach-O must resolve (to a file in the bundle
 /// or a system library available through the dyld shared cache), and imports
@@ -869,6 +915,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSString *> *problems = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSSet<NSString *> *> *exportCache = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSSet<NSString *> *> *manifestCache = [NSMutableDictionary dictionary];
 
     NSMutableArray<NSString *> *files = [NSMutableArray array];
     FNCollectFiles(bundlePath, files);
@@ -948,11 +995,23 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
                 continue;
             }
 
-            // Best-effort symbol coverage for imports bound to in-bundle dylibs.
-            // System libraries are skipped: their re-export stubs do not carry
-            // the real symbols in a symbol table, and dyld itself validates
-            // strong binds at load time anyway.
-            if (m.importsAvailable && [target hasPrefix:bundlePath]) {
+            // Best-effort symbol coverage.  Three cases:
+            //   * in-bundle, trusted (shim/overlay frameworks): skipped - their
+            //     symtab lists only the stub symbols, not what they re-export
+            //     from the real system frameworks, so a symtab check against
+            //     them generates false positives;
+            //   * in-bundle, regular dylib: checked against its symbol table;
+            //   * system library: checked against FenestraOverlayManifest.json
+            //     (the macOS-minus-iOS tbd diff), so the report names ALL the
+            //     app's imports the device cannot bind - dyld names only the
+            //     first one per launch.
+            BOOL targetInBundle = [target hasPrefix:bundlePath];
+            BOOL targetTrusted = NO;
+            if (targetInBundle && skipPaths) {
+                NSString *targetRel = [target substringFromIndex:bundlePath.length + 1];
+                targetTrusted = [skipPaths containsObject:targetRel];
+            }
+            if (m.importsAvailable && targetInBundle && !targetTrusted) {
                 NSSet<NSString *> *exports = exportCache[target];
                 if (!exports) {
                     exports = FNExportSetOfBinary(target);
@@ -995,6 +1054,55 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
                                 }
                             }
                         }
+                    }
+                }
+            } else if (m.importsAvailable && !targetInBundle) {
+                char sysFw[FN_MAX_NAME];
+                if (!FNFrameworkNameFromPath(target.fileSystemRepresentation,
+                                             sysFw, sizeof(sysFw))) continue;
+                NSString *fwKey = @(sysFw);
+                NSSet<NSString *> *missing =
+                    [self FNMissingSystemSymbolsForFramework:fwKey cache:manifestCache];
+                if (!missing) continue;
+                for (size_t j = 0; j < m.importCount; j++) {
+                    FNImport *imp = &m.imports[j];
+                    if (imp->weak) continue;
+                    uint8_t ord = imp->ordinal;
+                    if (ord == FN_SELF_LIBRARY_ORDINAL || ord >= FN_DYNAMIC_LOOKUP_ORDINAL) continue;
+                    const FNDylib *depLib = FNMachODylibForOrdinal(&m, ord);
+                    if (!depLib) continue;
+                    char depResolved[FN_MAX_PATH];
+                    if (!FNResolveDyldPath(depLib->path, loaderDir.fileSystemRepresentation,
+                                           execDir.fileSystemRepresentation,
+                                           combined, combinedCount,
+                                           depResolved, sizeof(depResolved))) {
+                        continue;
+                    }
+                    NSString *depAbs = FNCanonicalPath(
+                        [NSString stringWithUTF8String:depResolved]);
+                    if (![depAbs isEqualToString:target]) continue;
+                    NSString *sym = [NSString stringWithUTF8String:imp->name];
+                    if (!FNSetHasSymbolFlexible(missing, sym)) continue;
+                    NSMutableArray<NSString *> *list = symbolGaps[rel][target];
+                    if (!list) {
+                        list = [NSMutableArray array];
+                        symbolGaps[rel][target] = list;
+                    }
+                    if (list.count < 500 && ![list containsObject:sym]) {
+                        [list addObject:sym];
+                    }
+                }
+                // Mandatory imports of symbols the device's system library
+                // does not export are a real dyld abort, not just a gap.
+                // One concise entry per (file, library); the full list is in
+                // symbolGaps / the report UI.
+                NSMutableArray<NSString *> *list = symbolGaps[rel][target];
+                if (list.count) {
+                    NSString *problem = [NSString stringWithFormat:
+                        @"dyld: Symbol not found: %@\n  Referenced from: %@\n  Expected in: %@\n  (iOS %@ lacks %lu macOS-only symbols this app imports; full list under Missing symbols)",
+                        list.firstObject, rel, target, fwKey, (unsigned long)list.count];
+                    if (problems.count < 12 && ![problems containsObject:problem]) {
+                        [problems addObject:problem];
                     }
                 }
             }
@@ -1389,22 +1497,30 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
         [(report[@"summary"] ?: @{}) mutableCopy];
     NSFileManager *fm = NSFileManager.defaultManager;
 
-    // Trust the Fenestra shims (the conversion-time preflight skips them the
-    // same way; here they are already signed as part of the app bundle).
+    // Trust the Fenestra shim/overlay frameworks.  They are installed into
+    // the bundle's Frameworks/ dir and marked FenestraShim in their
+    // Info.plist; their symtab lists only the stub symbols, not what they
+    // re-export from the real system frameworks, so a symtab coverage check
+    // against them would produce false positives.
     NSMutableSet<NSString *> *skipPaths = [NSMutableSet set];
-    NSString *shimsDir = [[bundlePath stringByAppendingPathComponent:@"Fenestra"]
-        stringByAppendingPathComponent:@"Shims"];
-    for (NSString *name in [fm contentsOfDirectoryAtPath:shimsDir error:nil] ?: @[]) {
+    NSString *fwRoot = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:fwRoot error:nil] ?: @[]) {
         if (![name.pathExtension isEqualToString:@"framework"]) continue;
+        NSString *fwDir = [fwRoot stringByAppendingPathComponent:name];
+        NSDictionary *fwInfo = [NSDictionary dictionaryWithContentsOfFile:
+            [fwDir stringByAppendingPathComponent:@"Info.plist"]];
+        if (![fwInfo[@"FenestraShim"] boolValue]) continue;
         NSMutableArray<NSString *> *fwFiles = [NSMutableArray array];
-        FNCollectFiles([shimsDir stringByAppendingPathComponent:name], fwFiles);
+        FNCollectFiles(fwDir, fwFiles);
         for (NSString *f in fwFiles) {
             [skipPaths addObject:[f substringFromIndex:bundlePath.length + 1]];
         }
     }
 
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *> *symbolGaps =
+        [NSMutableDictionary dictionary];
     NSArray<NSString *> *problems =
-        [self preflightProblemsForBundleAtPath:bundlePath skipPaths:skipPaths symbolGaps:nil];
+        [self preflightProblemsForBundleAtPath:bundlePath skipPaths:skipPaths symbolGaps:symbolGaps];
 
     // Merge with the blocking problems recorded at conversion time (they stay
     // - a problem at conversion time does not disappear because the file
@@ -1418,11 +1534,52 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
         [NSSet setWithArray:summary[@"unresolvedDependencies"] ?: @[]];
     BOOL preflightOK = (blockingAll.count == 0);
 
+    // Merge the symbol gaps found at the installed location into the report
+    // (system-framework gaps depend on the device, so they are recomputed).
+    NSMutableArray<NSDictionary *> *gapEntries =
+        [NSMutableArray arrayWithArray:report[@"symbolGaps"] ?: @[]];
+    NSUInteger totalMissingSymbols = 0;
+    for (NSDictionary *e in gapEntries) {
+        totalMissingSymbols += [e[@"count"] ?: @0 unsignedIntegerValue];
+    }
+    for (NSString *fileRel in symbolGaps) {
+        for (NSString *libRel in symbolGaps[fileRel]) {
+            NSArray<NSString *> *syms = symbolGaps[fileRel][libRel];
+            if (!syms.count) continue;
+            NSDictionary *existing = nil;
+            for (NSDictionary *e in gapEntries) {
+                if ([e[@"file"] isEqualToString:fileRel] &&
+                    [e[@"library"] isEqualToString:libRel]) { existing = e; break; }
+            }
+            if (existing) {
+                NSMutableSet<NSString *> *merged =
+                    [NSMutableSet setWithArray:existing[@"symbols"] ?: @[]];
+                [merged addObjectsFromArray:syms];
+                NSUInteger idx = [gapEntries indexOfObject:existing];
+                gapEntries[idx] = @{@"file": fileRel,
+                                    @"library": libRel,
+                                    @"count": @(merged.count),
+                                    @"symbols": merged.allObjects};
+                totalMissingSymbols += merged.count
+                    - [existing[@"count"] ?: @0 unsignedIntegerValue];
+            } else {
+                [gapEntries addObject:@{
+                    @"file": fileRel,
+                    @"library": libRel,
+                    @"count": @(syms.count),
+                    @"symbols": syms,
+                }];
+                totalMissingSymbols += syms.count;
+            }
+        }
+    }
+    mutableReport[@"symbolGaps"] = gapEntries;
     summary[@"preflightPassed"] = @(preflightOK);
     summary[@"canLaunch"] = @(preflightOK);
-    summary[@"likelyRunnable"] = @(preflightOK && unresolved.count == 0);
+    summary[@"likelyRunnable"] = @(preflightOK && unresolved.count == 0 && totalMissingSymbols == 0);
     summary[@"blockingProblems"] = blockingAll;
     summary[@"blockingProblemCount"] = @(blockingAll.count);
+    summary[@"missingSymbolCount"] = @(totalMissingSymbols);
     NSString *text;
     if (!preflightOK) {
         text = [NSString stringWithFormat:@"Blocked: %@", blockingAll.firstObject];
