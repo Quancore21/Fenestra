@@ -35,7 +35,7 @@ static const char *const kFNStandardRPaths[] = {
 };
 #define kFNStandardRPathCount (sizeof(kFNStandardRPaths) / sizeof(kFNStandardRPaths[0]))
 
-static NSError *FNError(NSInteger code, NSString *msg) {
+static NSError *FNMakeError(NSInteger code, NSString *msg) {
     return [NSError errorWithDomain:FNMacAppConverterErrorDomain code:code
                            userInfo:@{NSLocalizedDescriptionKey: msg}];
 }
@@ -281,7 +281,7 @@ static BOOL FNPlanDependency(const char *dep,
                              NSMutableDictionary<NSString *, NSNumber *> *devCache,
                              NSMutableArray<NSString *> *unresolvedNames,
                              NSMutableArray<NSString *> *notes,
-                             NSString * *_Nullable *target, BOOL *weakRef) {
+                             NSString * __autoreleasing * _Nullable target, BOOL *weakRef) {
     *target = nil;
     *weakRef = NO;
     if (!dep || !dep[0]) return NO;
@@ -472,7 +472,7 @@ static NSString *FNPatchBinary(NSString *file,
         NSString *rel = FNRelativePath(file.stringByDeletingLastPathComponent, mapped);
         if (rel.length == 0) continue;
         NSString *newRp = [@"@loader_path/" stringByAppendingString:rel];
-        if (![newRp isEqualToString:rp]) {
+        if (![newRp isEqualToString:[NSString stringWithUTF8String:rp]]) {
             FNRewriteListAdd(&rw, rp, newRp.UTF8String, false);
         }
     }
@@ -652,7 +652,7 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
         [contents stringByAppendingPathComponent:@"Info.plist"]];
     NSString *exeName = srcInfo[@"CFBundleExecutable"];
     if (!srcInfo || !exeName.length) {
-        if (error) *error = FNError(FN_ERR_PLIST,
+        if (error) *error = FNMakeError(FN_ERR_PLIST,
             @"Info.plist of the macOS app is missing or has no CFBundleExecutable.");
         return NO;
     }
@@ -695,7 +695,7 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
     NSString *rootExe = [dest stringByAppendingPathComponent:exeName];
     NSString *srcExeResolved = srcExe.stringByResolvingSymlinksInPath;
     if (![fm fileExistsAtPath:srcExeResolved]) {
-        if (error) *error = FNError(FN_ERR_PLIST,
+        if (error) *error = FNMakeError(FN_ERR_PLIST,
             [NSString stringWithFormat:@"Contents/MacOS/%@ is missing.", exeName]);
         return NO;
     }
@@ -835,13 +835,13 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
     }
 
     if (patchErrors.count) {
-        if (error) *error = FNError(FN_ERR_PATCH, [patchErrors componentsJoinedByString:@"\n"]);
+        if (error) *error = FNMakeError(FN_ERR_PATCH, [patchErrors componentsJoinedByString:@"\n"]);
         return NO;
     }
 
     // The main executable must have been patched, otherwise nothing will run.
     if ([encrypted containsObject:exeName]) {
-        if (error) *error = FNError(FN_ERR_PATCH,
+        if (error) *error = FNMakeError(FN_ERR_PATCH,
             @"The main executable is encrypted (FairPlay). Fenestra needs a decrypted arm64 app.");
         return NO;
     }
@@ -853,7 +853,7 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
         }
     }
     if (!mainPatched) {
-        if (error) *error = FNError(FN_ERR_NO_ARM64,
+        if (error) *error = FNMakeError(FN_ERR_NO_ARM64,
             @"This macOS app has no arm64 (Apple Silicon) main executable. "
              "Fenestra only runs arm64 apps.");
         return NO;
@@ -897,7 +897,7 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
         patchedCount, (unsigned long)unresolvedSet.count];
     info[@"FNReportSummary"] = summaryText;
     if (![info writeToFile:[dest stringByAppendingPathComponent:@"Info.plist"] atomically:YES]) {
-        if (error) *error = FNError(FN_ERR_INFO_WRITE, @"Could not write the converted Info.plist.");
+        if (error) *error = FNMakeError(FN_ERR_INFO_WRITE, @"Could not write the converted Info.plist.");
         return NO;
     }
 
@@ -929,7 +929,7 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
                                                      error:nil];
     if (!json || ![json writeToFile:
             [dest stringByAppendingPathComponent:@"FNCompatibilityReport.json"] atomically:YES]) {
-        if (error) *error = FNError(FN_ERR_REPORT, @"Could not write FNCompatibilityReport.json.");
+        if (error) *error = FNMakeError(FN_ERR_REPORT, @"Could not write FNCompatibilityReport.json.");
         return NO;
     }
     return YES;
@@ -940,7 +940,7 @@ static void FNCollectFiles(NSString *dir, NSMutableArray<NSString *> *files) {
                                     error:(NSError **)error {
     NSString *app = [self findMacAppBundleInDirectory:directory];
     if (!app) {
-        if (error) *error = FNError(FN_ERR_NO_BUNDLE, @"No macOS .app bundle found in the archive.");
+        if (error) *error = FNMakeError(FN_ERR_NO_BUNDLE, @"No macOS .app bundle found in the archive.");
         return NO;
     }
     return [self convertMacAppAtPath:app intoPayloadAt:payload error:error];

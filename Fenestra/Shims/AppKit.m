@@ -12,10 +12,18 @@
 
 #pragma mark - Constants / notifications
 
-NSNotificationName const NSApplicationWillFinishLaunchingNotification = @"NSApplicationWillFinishLaunchingNotification";
-NSNotificationName const NSApplicationDidFinishLaunchingNotification  = @"NSApplicationDidFinishLaunchingNotification";
 NSNotificationName const NSApplicationWillTerminateNotification       = @"NSApplicationWillTerminateNotification";
 NSNotificationName const NSWindowDidResizeNotification                = @"NSWindowDidResizeNotification";
+
+// The guest's app delegate is an AppKit-style NSApplicationDelegate.  We declare
+// the selectors here so that dispatching NSNotification-based callbacks compiles
+// cleanly instead of colliding with UIKit's UIApplicationDelegate signatures.
+@protocol FNGuestAppDelegate <NSObject>
+@optional
+- (void)applicationWillFinishLaunching:(NSNotification *)notification;
+- (void)applicationDidFinishLaunching:(NSNotification *)notification;
+- (void)applicationWillTerminate:(NSNotification *)notification;
+@end
 
 typedef NS_ENUM(NSInteger, NSApplicationActivationPolicy) {
     NSApplicationActivationPolicyRegular = 0,
@@ -344,7 +352,7 @@ NSApplication *NSApp = nil;
     if (FNLaunched) return;
     NSNotification *will = [NSNotification notificationWithName:NSApplicationWillFinishLaunchingNotification object:self];
     NSNotification *did  = [NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:self];
-    id d = self.delegate;
+    id<FNGuestAppDelegate> d = (id<FNGuestAppDelegate>)self.delegate;
     if ([d respondsToSelector:@selector(applicationWillFinishLaunching:)]) [d applicationWillFinishLaunching:will];
     [NSNotificationCenter.defaultCenter postNotification:will];
     FNLaunched = YES;
@@ -378,7 +386,7 @@ NSApplication *NSApp = nil;
     CFRunLoopStop(CFRunLoopGetMain());
 }
 - (void)terminate:(id)sender {
-    id d = self.delegate;
+    id<FNGuestAppDelegate> d = (id<FNGuestAppDelegate>)self.delegate;
     if ([d respondsToSelector:@selector(applicationWillTerminate:)])
         [d applicationWillTerminate:[NSNotification notificationWithName:NSApplicationWillTerminateNotification object:self]];
     exit(0);
