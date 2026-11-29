@@ -53,10 +53,14 @@ def update_json_file_release(repo_url, json_file, latest_release):
         response = requests.get(apps_json_url)
         response.raise_for_status()
         data = response.json()
-    except json.JSONDecodeError as e:
-        print(f"Error reading JSON file: {e}")
-        data = {"apps": []}
-        raise
+    except (requests.exceptions.RequestException, json.JSONDecodeError, ValueError) as e:
+        # First run on a fresh fork: the "1.0" release (or its apps.json
+        # asset) does not exist yet.  Start from the template shipped in the
+        # repository instead of failing the whole job; the next run updates
+        # the published asset normally.
+        print(f"Note: {e}; falling back to the local apps.json template")
+        with open("./.github/apps.json", "r") as file:
+            data = json.load(file)
 
     app = data["apps"][0]
 
