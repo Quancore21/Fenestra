@@ -6,5 +6,6 @@ packages/
 *.xcarchive
 xcuserdata
 Resources/Frameworks/OpenSSL.framework
-Dependencies/OpenSSL.xcframework__pycache__/
+Dependencies/OpenSSL.xcframework
+__pycache__/
 *.pyc

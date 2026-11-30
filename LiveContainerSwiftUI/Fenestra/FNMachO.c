@@ -1026,6 +1026,30 @@ static bool fn_name_is_unresolved(const FNPatchOptions *opts, const char *name) 
     return false;
 }
 
+// True when the rebuilt command table already contains an LC_RPATH with
+// exactly this path.  Existing rpaths are always carried over (possibly
+// rewritten), so scanning the new table - not the original - is what
+// prevents duplicates when opts->addRPaths overlaps a rewritten rpath.
+// Duplicate rpaths are harmless to dyld but waste the very limited header
+// padding this patcher writes into.
+static bool fn_cmds_have_rpath(const FNBuffer *cmds, const char *path) {
+    uint64_t p = 0;
+    while (p + sizeof(fn_load_command) <= cmds->size) {
+        const fn_load_command *lc = (const fn_load_command *)(cmds->data + p);
+        if (lc->cmdsize < sizeof(fn_load_command) || p + lc->cmdsize > cmds->size) break;
+        if (lc->cmd == FN_LC_RPATH && lc->cmdsize >= sizeof(fn_rpath_command)) {
+            const fn_rpath_command *rc = (const fn_rpath_command *)(cmds->data + p);
+            if (rc->path < lc->cmdsize) {
+                const char *s = (const char *)(cmds->data + p + rc->path);
+                size_t cap = lc->cmdsize - rc->path;
+                if (memchr(s, 0, cap) && strcmp(s, path) == 0) return true;
+            }
+        }
+        p += lc->cmdsize;
+    }
+    return false;
+}
+
 static FNError fn_append_command(FNBuffer *cmds, const void *raw, uint32_t cmdsize) {
     return FNBufferAppend(cmds, raw, cmdsize);
 }
@@ -1130,7 +1154,11 @@ static FNError fn_build_command_table(const uint8_t *data,
             cur += lc->cmdsize;
             continue;
         }
-        if (dropOptional && fn_is_optional_command(lc->cmd)) {
+        // LC_UNIXTHREAD is only droppable when LC_MAIN carries the entry
+        // point.  Without LC_MAIN it IS the entry point; dropping it would
+        // produce a binary dyld cannot start.
+        bool keepUnixThread = lc->cmd == FN_LC_UNIXTHREAD && !m->hasMain;
+        if (dropOptional && fn_is_optional_command(lc->cmd) && !keepUnixThread) {
             result->commandsDropped++;
             cur += lc->cmdsize;
             continue;
@@ -1260,11 +1288,7 @@ static FNError fn_build_command_table(const uint8_t *data,
         for (size_t r = 0; r < opts->addRPathCount; r++) {
             const char *want = opts->addRPaths[r];
             if (!want || !want[0]) continue;
-            bool already = false;
-            for (size_t i = 0; i < m->rpathCount; i++) {
-                if (strcmp(m->rpaths[i].path, want) == 0) { already = true; break; }
-            }
-            if (already) continue;
+            if (fn_cmds_have_rpath(cmds, want)) continue;
             FNError err = fn_append_rpath_command(cmds, want);
             if (err != FN_OK) return err;
             result->rpathsAdded++;

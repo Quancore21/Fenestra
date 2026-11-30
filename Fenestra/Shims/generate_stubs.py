@@ -95,9 +95,63 @@ DATA_SUFFIX = (
     "Notification", "Key", "ErrorDomain", "ExceptionName",
     "VersionNumber", "Identifier", "DidChange",
 )
+
+# Data symbols whose real type is NOT a string pointer.  Emitting them as
+# CFStringRef would hand the guest the pointer bits reinterpreted as a
+# number (e.g. Unity reads NSAppKitVersionNumber to gate macOS code paths).
+# The value is the macOS 10.15 (Catalina) version number - a sane modern
+# baseline that does not advertise APIs newer than the shims can back.
+DATA_OVERRIDES = {
+    "NSAppKitVersionNumber": ("double", "1894.0"),
+}
 CLASS_RE = re.compile(r"@\s*(?:interface|implementation)\s+(\w+)")
 
 TBD_FIELDS = ("symbols", "weak-symbols", "objc-classes", "objc-eh-types")
+
+# Shared logging runtime emitted into every generated source.  The log file
+# must live in the GUEST app bundle (writable Documents/Applications/<X>.app),
+# not [NSBundle mainBundle] - inside LiveContainer the process main bundle is
+# LiveContainer itself, which is read-only on device.  The shim finds its own
+# image path with dladdr and takes the prefix up to ".app/"; when that fails
+# (e.g. a host build) it falls back to the temporary directory.
+LOG_RUNTIME = r'''static NSString *FNFenestraLogPath(void) {
+    static NSString *path;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info;
+        if (dladdr((void *)FNFenestraLogPath, &info) && info.dli_fname) {
+            NSString *image = [NSString stringWithUTF8String:info.dli_fname];
+            NSRange r = [image rangeOfString:@".app/" options:NSBackwardsSearch];
+            if (r.location != NSNotFound) {
+                path = [[image substringToIndex:NSMaxRange(r)]
+                    stringByAppendingPathComponent:@"FNUnimplementedLog.txt"];
+            }
+        }
+        if (!path.length) {
+            NSString *dir = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:@"Fenestra"];
+            [NSFileManager.defaultManager createDirectoryAtPath:dir
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            path = [dir stringByAppendingPathComponent:@"FNUnimplementedLog.txt"];
+        }
+    });
+    return path;
+}
+
+static void FNStubUnimplemented(const char *name) {
+    fprintf(stderr, "[Fenestra] unimplemented: %s\n", name);
+    static FILE *logFile = NULL;
+    static BOOL logTried = NO;
+    if (!logTried) {
+        logTried = YES;
+        NSString *p = FNFenestraLogPath();
+        if (p.length) {
+            logFile = fopen(p.fileSystemRepresentation, "a");
+            if (logFile) setvbuf(logFile, NULL, _IOLBF, 0);
+        }
+    }
+    if (logFile) fprintf(logFile, "unimplemented: %s\n", name);
+}'''
 
 
 def macos_sdk_path():
@@ -200,29 +254,10 @@ def emit_source(fw, symbols, classes, weak_data=False, exclude_classes=()):
     lines = [HEADER.format(fw=fw),
              "#import <Foundation/Foundation.h>",
              "#import <CoreFoundation/CFString.h>",
+             "#import <dlfcn.h>",
              "#include <stdio.h>",
              "",
-             "static void FNStubUnimplemented(const char *name) {",
-             '    fprintf(stderr, "[Fenestra] unimplemented: %s\\n", name);',
-             "    static FILE *logFile = NULL;",
-             "    static BOOL logTried = NO;",
-             "    if (!logTried) {",
-             "        logTried = YES;",
-             "        NSString *p = [[[NSBundle mainBundle] bundlePath]",
-             "            stringByAppendingPathComponent:@\"FNUnimplementedLog.txt\"];",
-             "        if (p.length) {",
-             "            logFile = fopen(p.fileSystemRepresentation, \"a\");",
-             "            if (logFile) setvbuf(logFile, NULL, _IOLBF, 0);",
-             "        }",
-             "    }",
-             "    if (logFile) fprintf(logFile, \"unimplemented: %s\\n\", name);",
-             "}",
-             "",
-             "__attribute__((used, noinline))",
-             "long FNStubGeneric(void) {",
-             '    fprintf(stderr, "[Fenestra] unimplemented symbol (mangled name)\\n");',
-             "    return 0;",
-             "}",
+             *LOG_RUNTIME.splitlines(),
              "",
              ]
     emitted_data = set()
@@ -255,9 +290,15 @@ def emit_source(fw, symbols, classes, weak_data=False, exclude_classes=()):
             if name in emitted_data:
                 continue
             emitted_data.add(name)
-            lines.append(
-                f'__attribute__(({weak}used)) CFStringRef const {name} = CFSTR("{name}");'
-            )
+            if name in DATA_OVERRIDES:
+                ctype, value = DATA_OVERRIDES[name]
+                lines.append(
+                    f"__attribute__(({weak}used)) {ctype} {name} = {value};"
+                )
+            else:
+                lines.append(
+                    f'__attribute__(({weak}used)) CFStringRef const {name} = CFSTR("{name}");'
+                )
         else:
             if name in emitted_fn:
                 continue
@@ -345,24 +386,10 @@ def emit_overlay_source(fw, symbols, classes):
              "#import <Foundation/Foundation.h>",
              "#import <CoreFoundation/CFString.h>",
              "#import <dlfcn.h>",
-             "#import <string.h>",
-             "#import <stdio.h>",
+             "#include <string.h>",
+             "#include <stdio.h>",
              "",
-             "static void FNStubUnimplemented(const char *name) {",
-             '    fprintf(stderr, "[Fenestra] unimplemented: %s\\n", name);',
-             "    static FILE *logFile = NULL;",
-             "    static BOOL logTried = NO;",
-             "    if (!logTried) {",
-             "        logTried = YES;",
-             "        NSString *p = [[[NSBundle mainBundle] bundlePath]",
-             "            stringByAppendingPathComponent:@\"FNUnimplementedLog.txt\"];",
-             "        if (p.length) {",
-             "            logFile = fopen(p.fileSystemRepresentation, \"a\");",
-             "            if (logFile) setvbuf(logFile, NULL, _IOLBF, 0);",
-             "        }",
-             "    }",
-             "    if (logFile) fprintf(logFile, \"unimplemented: %s\\n\", name);",
-             "}",
+             *LOG_RUNTIME.splitlines(),
              "",
              "// The ORIGINAL system framework, by absolute path - never",
              "// RTLD_DEFAULT (could find this overlay's own export) and never",
@@ -385,6 +412,7 @@ def emit_overlay_source(fw, symbols, classes):
              "",
              ]
     emitted_data = set()
+    data_types = {}
     emitted_fn = set()
     weird = []
     for c in sorted(classes):
@@ -411,8 +439,29 @@ def emit_overlay_source(fw, symbols, classes):
             if raw in emitted_data:
                 continue
             emitted_data.add(raw)
-            # Non-const storage: the constructor copies the original value in.
-            lines.append(f'CFStringRef {raw} = CFSTR("{raw}");')
+            if raw in DATA_OVERRIDES:
+                ctype, value = DATA_OVERRIDES[raw]
+            else:
+                ctype, value = "CFStringRef", f'CFSTR("{raw}")'
+            data_types[raw] = (ctype, value)
+            # The exported storage is defined in ASSEMBLY, never as a C
+            # variable: a C definition of e.g. 'CFStringRef kSecAttrAccess'
+            # clashes with the SDK header declaration 'const CFStringRef
+            # kSecAttrAccess' (the iOS tbd may omit public symbols the header
+            # still declares - exactly the tbd-vs-reality gap the transparent
+            # resolution covers).  Two labels, one 8-byte slot: the exported
+            # name and a unique C-visible alias for the fixup code.
+            lines += [
+                "__asm__(",
+                '    ".data\\n.align 3\\n"',
+                f'    ".globl _{raw}\\n"',
+                f'    ".globl _FNSlot_{raw}\\n"',
+                f'"_{raw}:\\n"',
+                f'"_FNSlot_{raw}:\\n"',
+                '    ".quad 0\\n"',
+                ");",
+                f"extern {ctype} FNSlot_{raw};",
+            ]
         else:
             if raw in emitted_fn:
                 continue
@@ -448,6 +497,14 @@ def emit_overlay_source(fw, symbols, classes):
     # before the executable's; guest code runs after all initializers).
     lines += ["",
               "__attribute__((constructor)) static void FNOverlayInit(void) {",
+              "    // Fallbacks first: even if the original framework cannot be",
+              "    // opened, no exported constant is left NULL (a NULL notification",
+              "    // name, for instance, means 'every notification' to",
+              "    // CFNotificationCenter).",
+              ]
+    for raw in sorted(emitted_data):
+        lines.append(f'    FNSlot_{raw} = {data_types[raw][1]};')
+    lines += [
               "    Dl_info si;",
               "    void *selfBase = dladdr((void *)FNOverlayInit, &si)",
               "        ? si.dli_fbase : NULL;",
@@ -460,16 +517,19 @@ def emit_overlay_source(fw, symbols, classes):
               "    long forwarded = 0, fallback = 0;"]
     for raw in sorted(emitted_data):
         lines += [
-            f'    p = dlsym(h, "_{raw}");',
+            # dlsym takes the C name; dyld itself prepends the Mach-O
+            # underscore (verified in DyldAPIs.cpp), so passing "_{raw}"
+            # would search for "__{raw}" and never match.
+            f'    p = dlsym(h, "{raw}");',
             "    if (FNOverlayIsForeign(p, selfBase)) {",
-            f"        memcpy((void *)&{raw}, p, sizeof(p)); forwarded++;",
+            f"        memcpy((void *)&FNSlot_{raw}, p, sizeof(FNSlot_{raw})); forwarded++;",
             "    } else {",
             f'        FNStubUnimplemented("{raw} (no original; fallback constant)"); fallback++;',
             "    }",
         ]
     for raw in sorted(emitted_fn):
         lines += [
-            f'    p = dlsym(h, "_{raw}");',
+            f'    p = dlsym(h, "{raw}");',
             "    if (FNOverlayIsForeign(p, selfBase)) {",
             f"        FNOrig_{raw} = p; forwarded++;",
             "    } else {",

@@ -148,6 +148,26 @@ struct LCAppSettingsView: View {
                             }
                         }
                     }
+                    if let implLog = try? String(contentsOfFile: URL(fileURLWithPath: appInfo.bundlePath())
+                            .appendingPathComponent("FNUnimplementedLog.txt").path, encoding: .utf8),
+                       !implLog.isEmpty {
+                        NavigationLink {
+                            ScrollView {
+                                Text(implLog)
+                                    .font(.footnote.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding()
+                            }
+                            .navigationTitle("Unimplemented log")
+                        } label: {
+                            HStack {
+                                Text("Unimplemented log")
+                                Spacer()
+                                Text("FNUnimplementedLog.txt").foregroundColor(.gray)
+                            }
+                        }
+                    }
                     if let intel = summary["intelOnlyBinaries"] as? [String], !intel.isEmpty {
                         NavigationLink {
                             List(intel, id: \.self) { Text($0) }

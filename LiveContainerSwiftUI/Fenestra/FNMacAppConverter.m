@@ -858,9 +858,10 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
 /// for frameworks iOS ships in a trimmed form, the macOS-only symbol list -
 /// the macOS-minus-iOS SDK .tbd diff.  The preflight uses it to report, up
 /// front and per library, which of the app's imports iOS cannot bind at all
-/// (dyld names only the first one per launch).  Returns @{frameworkName:
-/// @{symbols: NSSet, missingClasses: ...}} or {} when unavailable (older
-/// builds, host tests).
+/// (dyld names only the first one per launch).  Shape:
+/// @{frameworkName: @{@"missingSymbols": NSArray<NSString *>,
+///                    @"missingClasses": NSArray<NSString *>}},
+/// or @{} when unavailable (older builds, host tests).
 + (NSDictionary<NSString *, NSDictionary *> *)FNOverlayManifest {
     static NSDictionary<NSString *, NSDictionary *> *manifest;
     static dispatch_once_t once;

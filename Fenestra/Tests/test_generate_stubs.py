@@ -142,9 +142,19 @@ def main():
 
         # Overlay emission: transparent forwarding shapes.
         osrc = gs.emit_overlay_source("Security", missing_syms, set())
-        check('CFStringRef kSecOIDX509V1IssuerName = CFSTR("kSecOIDX509V1IssuerName");' in osrc,
-              "overlay constant: fallback storage (non-const, replaced at load)")
-        check("memcpy((void *)&kSecOIDX509V1IssuerName, p, sizeof(p));" in osrc,
+        check('".globl _kSecOIDX509V1IssuerName\\n"' in osrc,
+              "overlay constant: exported storage defined in assembly")
+        check("CFStringRef kSecOIDX509V1IssuerName =" not in osrc,
+              "overlay constant: no C definition that could clash with an SDK header")
+        check("extern CFStringRef FNSlot_kSecOIDX509V1IssuerName;" in osrc,
+              "overlay constant: unique C-visible alias for the fixup")
+        check('FNSlot_kSecOIDX509V1IssuerName = CFSTR("kSecOIDX509V1IssuerName");' in osrc,
+              "overlay constant: fallback set before any resolution")
+        check('dlsym(h, "kSecOIDX509V1IssuerName")' in osrc,
+              "overlay constant: dlsym uses the C name (dyld adds the underscore)")
+        check('dlsym(h, "_kSecOIDX509V1IssuerName")' not in osrc,
+              "overlay constant: never double the Mach-O underscore for dlsym")
+        check("memcpy((void *)&FNSlot_kSecOIDX509V1IssuerName, p, sizeof(FNSlot_kSecOIDX509V1IssuerName));" in osrc,
               "overlay constant: original VALUE copied from the system storage")
         check("SecTrustEvaluate" not in osrc,
               "overlay does not stub symbols the iOS framework already has")
@@ -155,7 +165,7 @@ def main():
               "overlay function: pure jump (ABI-transparent for any signature)")
         check("void *FNOrig_SecFooOnlyOnMac = (void *)&FNFallback_SecFooOnlyOnMac;" in fsrc,
               "overlay function: slot defaults to the logging fallback")
-        check('dlsym(h, "_SecFooOnlyOnMac");' in fsrc,
+        check('dlsym(h, "SecFooOnlyOnMac");' in fsrc,
               "overlay function: original resolved via the framework handle")
         check("dlsym(RTLD_DEFAULT" not in fsrc and "dlsym(RTLD_NEXT" not in fsrc
               and "RTLD_LAZY | RTLD_GLOBAL" in fsrc,
@@ -166,6 +176,22 @@ def main():
               "overlay resolution happens at load time, before guest code")
         check('movi v0.16b, #0' in fsrc,
               "fallback zeroes the vector return register too")
+
+        # Typed constant override: NSAppKitVersionNumber is a double.
+        tsrc = gs.emit_source("Test", {"_NSAppKitVersionNumber"}, set())
+        check("double NSAppKitVersionNumber = 1894.0;" in tsrc,
+              "NSAppKitVersionNumber emitted as a double, not a string pointer")
+        check('CFStringRef const NSAppKitVersionNumber' not in tsrc,
+              "no CFStringRef definition for the numeric constant")
+
+        # Log path: the guest app bundle (via dladdr of the shim's own image),
+        # not [NSBundle mainBundle] (read-only LiveContainer on device).
+        for src_name, text in (("overlay", fsrc), ("stub", gs.emit_source("Test", set(), set()))):
+            check("FNFenestraLogPath" in text and "dli_fname" in text
+                  and 'rangeOfString:@".app/"' in text,
+                  f"{src_name}: log written next to the guest app bundle")
+            check("NSBundle mainBundle" not in text,
+                  f"{src_name}: no read-only mainBundle log path")
 
     if failures == 0:
         print("generate_stubs parser test passed")
