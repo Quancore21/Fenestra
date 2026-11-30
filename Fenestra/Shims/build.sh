@@ -56,11 +56,15 @@ build_fw AppKit "$HERE/AppKit.m" "$STUB_SRC/AppKitStubs.m" \
 
 # Overlay frameworks for system frameworks iOS ships in a TRIMMED form
 # (macOS exports more symbols than iOS).  The overlay re-exports the real
-# iOS framework (so every symbol the device has keeps working) and adds
-# stubs for exactly the macOS-only symbols (the macOS-minus-iOS tbd diff).
-# The converter rewrites dependencies from /System/Library/... to these,
-# which is the only way to make such symbols resolvable at all.
-build_fw Security "$STUB_SRC/SecurityOverlay.m" \
-    -Xlinker -reexport_framework -Xlinker Security
+# iOS framework (every symbol the device has keeps working through the
+# re-export) and adds the macOS-only symbols (the macOS-minus-iOS tbd
+# diff) TRANSPARENTLY: each stub resolves the original system symbol at
+# load time and forwards to it; the logging fallback runs only when the
+# original genuinely does not exist.  The converter rewrites dependencies
+# from /System/Library/... to these.
+for NAME in Security AVFoundation CoreGraphics CoreVideo; do
+  build_fw "$NAME" "$STUB_SRC/${NAME}Overlay.m" \
+      -Xlinker -reexport_framework -Xlinker "$NAME"
+done
 
 echo "built shims in $OUT"

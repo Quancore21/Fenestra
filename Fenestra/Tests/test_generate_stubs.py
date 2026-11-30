@@ -140,12 +140,32 @@ def main():
         missing2, _ = gs.overlay_diff(mac_sdk, os.path.join(tmp, "empty"), "Security")
         check(missing2 is None, "diff without an iOS tbd reports None")
 
-        # Overlay emission compiles to the expected shapes.
-        osrc = gs.emit_source("Security (iOS overlay)", missing_syms, set())
-        check('CFStringRef const kSecOIDX509V1IssuerName = CFSTR(' in osrc,
-              "overlay emits the macOS-only constant as a real CFStringRef")
+        # Overlay emission: transparent forwarding shapes.
+        osrc = gs.emit_overlay_source("Security", missing_syms, set())
+        check('CFStringRef kSecOIDX509V1IssuerName = CFSTR("kSecOIDX509V1IssuerName");' in osrc,
+              "overlay constant: fallback storage (non-const, replaced at load)")
+        check("memcpy((void *)&kSecOIDX509V1IssuerName, p, sizeof(p));" in osrc,
+              "overlay constant: original VALUE copied from the system storage")
         check("SecTrustEvaluate" not in osrc,
               "overlay does not stub symbols the iOS framework already has")
+
+        # A macOS-only FUNCTION: branch-through-slot stub, no RTLD_DEFAULT.
+        fsrc = gs.emit_overlay_source("Security", {"_SecFooOnlyOnMac"}, set())
+        check('".globl _SecFooOnlyOnMac\\n"' in fsrc and '"br x16\\n"' in fsrc,
+              "overlay function: pure jump (ABI-transparent for any signature)")
+        check("void *FNOrig_SecFooOnlyOnMac = (void *)&FNFallback_SecFooOnlyOnMac;" in fsrc,
+              "overlay function: slot defaults to the logging fallback")
+        check('dlsym(h, "_SecFooOnlyOnMac");' in fsrc,
+              "overlay function: original resolved via the framework handle")
+        check("dlsym(RTLD_DEFAULT" not in fsrc and "dlsym(RTLD_NEXT" not in fsrc
+              and "RTLD_LAZY | RTLD_GLOBAL" in fsrc,
+              "overlay resolves originals only via the framework handle")
+        check("dli_fbase != selfBase" in fsrc,
+              "overlay guards against resolving its own export")
+        check("__attribute__((constructor))" in fsrc,
+              "overlay resolution happens at load time, before guest code")
+        check('movi v0.16b, #0' in fsrc,
+              "fallback zeroes the vector return register too")
 
     if failures == 0:
         print("generate_stubs parser test passed")
