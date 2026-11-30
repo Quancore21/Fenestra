@@ -14,11 +14,20 @@ def prepare_description(text):
     text = re.sub(r'\r\n\r\n', '\r \n', text) # Replace \r\n\r\n with \r \n (avoid incorrect display of the description regarding paragraphs)
     return text
 
+def _gh_api_headers():
+    # The runners' IP is shared by thousands of jobs: an unauthenticated
+    # GitHub API call gets the 60/hour anonymous rate limit and the whole
+    # release job dies with a flaky 403.  The workflow passes GITHUB_TOKEN;
+    # authenticated calls get their own limit.
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
 def fetch_latest_release(repo_url, is_nightly: bool):
     api_url = f"https://api.github.com/repos/{repo_url}/releases"
-    headers = {
-        "Accept": "application/vnd.github+json",
-    }
+    headers = _gh_api_headers()
     try:
         response = requests.get(api_url, headers=headers)
         response.raise_for_status()
