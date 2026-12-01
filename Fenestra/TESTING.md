@@ -37,6 +37,9 @@ Test device: iPhone18,3, iOS 27.2.1 (JIT-less mode only since iOS 26).
 | rpath dedup scans the REBUILT command table (covers rewritten rpaths), so an added rpath equal to a rewritten one no longer duplicates | unit | host (test_macho.exe: all groups pass) | pass | 2026-11-30 |
 | `LC_UNIXTHREAD` is kept when the binary has no `LC_MAIN` (it is the entry point; dropping it produced an unstartable binary) | unit | host (test_macho.exe: optional-commands group passes; UNIXTHREAD-only fixture is a follow-up) | pass (by shape); dedicated fixture pending | 2026-11-30 |
 | Settings UI shows `FNUnimplementedLog.txt` for the selected app | UI build | CI (planned: Xcode build) | pending CI | 2026-11-30 |
+| App icons: `AppIcon.icon` (Osnova) + `AppIconEvent.icon` (Ivent) bundles, project wiring, picker code, 4 localization keys in 16 locales | metadata consistency | host (Windows, `Fenestra/Tests/test_app_icons.py`) | pass | 2026-12-01 |
+| Icon Composer primary + alternate icons compile through actool and both appear in the IPA | build only | CI (planned: Xcode archive + IPA inspection) | pending CI | 2026-12-01 |
+| Switching Main/Event in Settings changes the Home Screen icon and survives relaunch | behaviour | device (iPhone18,3, iOS 27.2.1) | not tested yet | — |
 | Preflight reports macOS-only symbols an app imports from trimmed system frameworks (manifest, no overlay yet) | integration | CI (planned) / device (planned) | pending CI | — |
 | Repreflight trusts only FenestraShim-marked frameworks (marker in Info.plist, skipPaths from Frameworks/) | integration | CI (planned: conversion+repreflight round-trip still passes) | pending CI | — |
 | AudioUnit → AudioToolbox redirect resolves UnityPlayer.dylib's audio deps | behaviour | device | not tested yet | — |

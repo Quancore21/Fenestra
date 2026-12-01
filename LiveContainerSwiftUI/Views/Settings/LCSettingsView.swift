@@ -7,7 +7,35 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 import UserNotifications
+
+enum LCAppIconChoice: String, CaseIterable, Identifiable {
+    case main
+    case event
+
+    var id: String { rawValue }
+
+    var alternateIconName: String? {
+        switch self {
+        case .main: nil
+        case .event: "AppIconEvent"
+        }
+    }
+
+    var titleKey: String {
+        switch self {
+        case .main: "lc.settings.appIcon.main"
+        case .event: "lc.settings.appIcon.event"
+        }
+    }
+
+    init(alternateIconName: String?) {
+        // AppIconGrey is an internal asset for guest apps, so treat it and any
+        // unknown name as the primary icon.
+        self = alternateIconName == LCAppIconChoice.event.alternateIconName ? .event : .main
+    }
+}
 
 enum JITEnablerType : Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
@@ -39,6 +67,9 @@ struct LCSettingsView: View {
     @State var successInfo = ""
 
     @State private var certificateDataFound = false
+    @State private var appIconChoice: LCAppIconChoice = .main
+    @State private var appIconChangeInFlight = false
+    @State private var supportsAlternateIcons = UIApplication.shared.supportsAlternateIcons
     
     @StateObject private var certificateImportAlert = YesNoHelper()
     @StateObject private var certificateImportFromBuiltInSideStoreAlert = YesNoHelper()
@@ -77,6 +108,16 @@ struct LCSettingsView: View {
     init() {
         _certificateDataFound = State(initialValue: LCSharedUtils.certificatePassword() != nil)
         _store = State(initialValue: LCUtils.store())
+    }
+
+    private var appIconSelection: Binding<LCAppIconChoice> {
+        Binding(
+            get: { appIconChoice },
+            set: { newChoice in
+                appIconChoice = newChoice
+                applyAppIcon(newChoice)
+            }
+        )
     }
     
     var body: some View {
@@ -215,6 +256,20 @@ struct LCSettingsView: View {
                     Text("lc.settings.interface".loc)
                 } footer: {
                     Text("lc.settings.dynamicColors.desc".loc)
+                }
+                if supportsAlternateIcons {
+                    Section {
+                        Picker(selection: appIconSelection) {
+                            ForEach(LCAppIconChoice.allCases) { choice in
+                                Text(choice.titleKey.loc).tag(choice)
+                            }
+                        } label: {
+                            Text("lc.settings.appIcon".loc)
+                        }
+                        .disabled(appIconChangeInFlight)
+                    } footer: {
+                        Text("lc.settings.appIcon.desc".loc)
+                    }
                 }
                 Section{
                     Toggle(isOn: $frameShortIcon) {
@@ -445,6 +500,8 @@ struct LCSettingsView: View {
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .onAppear() {
+            supportsAlternateIcons = UIApplication.shared.supportsAlternateIcons
+            appIconChoice = LCAppIconChoice(alternateIconName: UIApplication.shared.alternateIconName)
             if !isViewAppeared {
                 guard sharedModel.selectedTab == .settings, let link = sharedModel.deepLink else { return }
                 sharedModel.deepLink = nil
@@ -469,6 +526,23 @@ struct LCSettingsView: View {
     
     func openTwitter() {
         UIApplication.shared.open(URL(string: "https://twitter.com/khanhduytran0")!)
+    }
+
+    func applyAppIcon(_ choice: LCAppIconChoice) {
+        guard supportsAlternateIcons else { return }
+        guard choice.alternateIconName != UIApplication.shared.alternateIconName else { return }
+
+        appIconChangeInFlight = true
+        UIApplication.shared.setAlternateIconName(choice.alternateIconName) { error in
+            DispatchQueue.main.async {
+                appIconChangeInFlight = false
+                if let error {
+                    appIconChoice = LCAppIconChoice(alternateIconName: UIApplication.shared.alternateIconName)
+                    errorInfo = error.localizedDescription
+                    errorShow = true
+                }
+            }
+        }
     }
 
     func clearNotifications() {
