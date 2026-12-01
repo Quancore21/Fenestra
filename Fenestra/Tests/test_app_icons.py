@@ -49,13 +49,19 @@ def check_icon_bundle(name, expected_layers):
         errors.append(f"{name}.icon/icon.json is not valid JSON: {exc}")
         return
 
+    groups = data.get("groups", [])
+    visible_groups = [group for group in groups if not group.get("hidden", False)]
+    check(len(visible_groups) <= 4,
+          f"{name}.icon has {len(visible_groups)} visible groups; actool allows at most 4")
+
     layers = []
-    for group in data.get("groups", []):
+    for group in groups:
         for layer in group.get("layers", []):
             layers.append(layer)
 
     check(len(layers) >= expected_layers,
           f"{name}.icon has {len(layers)} layers, expected at least {expected_layers}")
+    check(bool(data.get("fill")), f"{name}.icon has no background fill")
 
     for layer in layers:
         image_name = layer.get("image-name")
