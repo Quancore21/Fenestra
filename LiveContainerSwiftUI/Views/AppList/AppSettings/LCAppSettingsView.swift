@@ -193,6 +193,56 @@ struct LCAppSettingsView: View {
                             }
                         }
                     }
+                    // Fenestra dossier (formatVersion 4): the on-device Phase-0
+                    // verdict - Unity backend, graphics stack and the G0 gates.
+                    if let dossier = report["dossier"] as? [String: Any] {
+                        let backend = dossier["unityBackend"] as? String ?? "unknown"
+                        HStack {
+                            Text("Unity backend")
+                            Spacer()
+                            Text(backend)
+                                .foregroundColor(backend == "monoJit" ? .red
+                                    : backend == "il2cpp" ? .green : .gray)
+                        }
+                        if let graphics = dossier["graphics"] as? [String: Any] {
+                            let openGL = graphics["desktopOpenGL"] as? Bool ?? false
+                            let metal = graphics["metal"] as? Bool ?? false
+                            HStack {
+                                Text("Graphics")
+                                Spacer()
+                                Text(openGL ? "Desktop OpenGL"
+                                        : metal ? "Metal" : "Unknown")
+                                    .foregroundColor(openGL ? .red : (metal ? .green : .gray))
+                            }
+                        }
+                        if let gates = dossier["gates"] as? [String: String], !gates.isEmpty {
+                            ForEach(gates.keys.sorted(), id: \.self) { key in
+                                let status = gates[key] ?? "unknown"
+                                HStack {
+                                    Text(key)
+                                        .font(.footnote)
+                                    Spacer()
+                                    Text(status)
+                                        .foregroundColor(status == "pass" ? .green
+                                            : status == "fail" ? .red : .orange)
+                                }
+                            }
+                        }
+                        if let blockers = dossier["blockers"] as? [String], !blockers.isEmpty {
+                            NavigationLink {
+                                List(blockers, id: \.self) { Text($0)
+                                        .font(.footnote)
+                                        .textSelection(.enabled) }
+                                    .navigationTitle("Dossier blockers")
+                            } label: {
+                                HStack {
+                                    Text("Dossier blockers")
+                                    Spacer()
+                                    Text("\(blockers.count)").foregroundColor(.orange)
+                                }
+                            }
+                        }
+                    }
                  } header: {
                     Text("Fenestra compatibility")
                 }

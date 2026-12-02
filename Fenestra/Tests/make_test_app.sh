@@ -40,8 +40,16 @@ int UnityPlayerVersion(void) { return 42; }
 EOF
 
 cat > "$OUT/main.c" <<'EOF'
+/* Fenestra dossier markers: make this synthetic app Unity-IL2CPP/Metal-like
+   so the converter's Phase-0 dossier (unityBackend, graphics gates) can be
+   tested end to end.  The markers end up in __TEXT,__cstring of the
+   executable, which is where the dossier looks for them. */
+const char *kFenestraDossierMarkers = "GameAssembly libil2cpp MTLDevice";
 int UnityPlayerVersion(void);
-int main(void) { return UnityPlayerVersion() == 42 ? 0 : 1; }
+int main(void) {
+    if (kFenestraDossierMarkers[0] == 'x') return 3;  // keep the string alive
+    return UnityPlayerVersion() == 42 ? 0 : 1;
+}
 EOF
 
 xcrun clang -arch arm64 -dynamiclib -Wl,-headerpad_max_install_names \

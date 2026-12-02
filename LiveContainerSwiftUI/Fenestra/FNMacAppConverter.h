@@ -52,6 +52,23 @@ extern NSErrorDomain const FNMacAppConverterErrorDomain;
 /// Parse FNCompatibilityReport.json of a previously converted bundle (nil if absent).
 + (nullable NSDictionary *)compatibilityReportForBundleAtPath:(NSString *)bundlePath;
 
+/// Build the Fenestra dossier: on-device Phase-0 audit of a bundle.  Every
+/// Mach-O is analysed (dependency paths, imported symbol names as collected by
+/// FNMachOAnalyze, and the printable strings of the __TEXT segment) and the
+/// bundle layout is checked for helper processes.  Classifies the Unity
+/// scripting backend (il2cpp / monoJit / none / unknown), the graphics /
+/// windowing / audio / input stack, and evaluates the Phase-0 gates:
+///   g0_1_arm64    - arm64 slice present, nothing FairPlay-encrypted
+///   g0_2_jit      - no Mono JIT backend (monoJit -> "fail")
+///   g0_3_graphics - Metal -> "pass", desktop OpenGL -> "fail"
+///   g0_4_helpers  - helpers found -> "warning"
+/// Also lists `blockers` as severity-prefixed ("error:"/"warning:") strings.
+/// Fenestra shim frameworks (marked FenestraShim in their Info.plist) are
+/// skipped: their stubs mention macOS-only API names even when the app does
+/// not.  Returns the dictionary written as `dossier` in
+/// FNCompatibilityReport.json (formatVersion 4+).  Exposed for host tests.
++ (NSDictionary *)buildDossierForBundleAtPath:(NSString *)bundlePath;
+
 /// Simulate what dyld will do when loading a converted bundle: every mandatory
 /// dependency of every Mach-O must resolve (file in the bundle or a system
 /// library available through the dyld shared cache), and imports bound to

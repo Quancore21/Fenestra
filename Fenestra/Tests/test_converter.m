@@ -169,9 +169,70 @@ static void testGoodApp(NSString *source, NSString *payload) {
     check([FNMacAppConverter preflightBundleAtPath:dest] == nil,
           "preflightBundleAtPath returns nil for the good app");
 
+    // Phase-0 dossier (formatVersion 4): the fixture is Unity-like
+    // (GameAssembly/libil2cpp/MTLDevice markers in the executable), so the
+    // dossier must classify it as il2cpp + Metal and pass all G0 gates.
+    check([report[@"formatVersion"] integerValue] >= 4,
+          "report formatVersion is 4");
+    NSDictionary *dossier = report[@"dossier"];
+    check([dossier isKindOfClass:NSDictionary.class],
+          "report contains a dossier");
+    check([dossier[@"unityBackend"] isEqualToString:@"il2cpp"],
+          "dossier classifies the Unity backend as il2cpp");
+    check([dossier[@"graphics"][@"metal"] boolValue],
+          "dossier detects Metal");
+    check(![dossier[@"graphics"][@"desktopOpenGL"] boolValue],
+          "dossier does not flag desktop OpenGL");
+    NSDictionary *gates = dossier[@"gates"];
+    check([gates[@"g0_1_arm64"] isEqualToString:@"pass"],
+          "dossier gate G0.1 (arm64) passes");
+    check([gates[@"g0_2_jit"] isEqualToString:@"pass"],
+          "dossier gate G0.2 (jit) passes for il2cpp");
+    check([gates[@"g0_3_graphics"] isEqualToString:@"pass"],
+          "dossier gate G0.3 (graphics) passes for Metal");
+    check([gates[@"g0_4_helpers"] isEqualToString:@"pass"],
+          "dossier gate G0.4 (helpers) passes when no helpers are present");
+    check([dossier[@"blockers"] isKindOfClass:NSArray.class] &&
+          [dossier[@"blockers"] count] == 0,
+          "dossier lists no blockers for the good app");
+
+    // The public API agrees with what the converter embedded in the report.
+    NSDictionary *directDossier = [FNMacAppConverter buildDossierForBundleAtPath:dest];
+    check([directDossier isKindOfClass:NSDictionary.class] &&
+          [directDossier[@"unityBackend"] isEqualToString:@"il2cpp"],
+          "buildDossierForBundleAtPath classifies the converted bundle directly");
+
     // Regression guard: no rewritten dependency may point outside the bundle
     // (the "/var/.../tmp/FenestraImport/..." class of load errors).
     testNoEscapingDependencies(dest);
+}
+
+// The dossier must degrade to honest "unknown" values on a directory with no
+// analysable Mach-O instead of guessing.
+static void testDossierOnEmptyDirectory(void) {
+    fprintf(stderr, "-- dossier on an empty directory\n");
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"fndossier-%@", NSUUID.UUID.UUIDString]];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                         attributes:nil error:nil]) {
+        check(NO, "dossier empty test: cannot create fixture");
+        return;
+    }
+    NSDictionary *dossier = [FNMacAppConverter buildDossierForBundleAtPath:dir];
+    check([dossier isKindOfClass:NSDictionary.class], "dossier returned for an empty directory");
+    check([dossier[@"unityBackend"] isEqualToString:@"unknown"],
+          "no binaries: unityBackend is unknown");
+    NSDictionary *gates = dossier[@"gates"];
+    check([gates isKindOfClass:NSDictionary.class] &&
+          [gates[@"g0_1_arm64"] isEqualToString:@"unknown"] &&
+          [gates[@"g0_2_jit"] isEqualToString:@"unknown"] &&
+          [gates[@"g0_3_graphics"] isEqualToString:@"unknown"],
+          "no binaries: the content gates report unknown");
+    check([gates[@"g0_4_helpers"] isEqualToString:@"pass"],
+          "no helpers: gate G0.4 passes");
+    [fm removeItemAtPath:dir error:nil];
 }
 
 static void testBlockedApp(NSString *source, NSString *payload) {
@@ -264,6 +325,7 @@ int main(int argc, const char *argv[]) {
         testCanonicalPath();
         testGoodApp(good, payload);
         testBlockedApp(blocked, payload);
+        testDossierOnEmptyDirectory();
 
         if (gFailures == 0) puts("FNMacAppConverter: integration test passed");
     }

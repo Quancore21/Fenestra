@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 NSErrorDomain const FNMacAppConverterErrorDomain = @"FenestraConverter";
 
@@ -1122,6 +1123,306 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
     return problems.count ? [problems componentsJoinedByString:@"\n"] : nil;
 }
 
+// ---------------------------------------------------------------------------
+// Fenestra dossier (Phase 0 audit / gate G0)
+// ---------------------------------------------------------------------------
+
+// Case-insensitive substring search over a bounded buffer (portable: strcasestr
+// is not available on every host this file compiles for).
+static BOOL FNCasedContains(const char *hay, size_t hayLen, const char *needle) {
+    size_t needleLen = strlen(needle);
+    if (!needleLen || needleLen > hayLen) return NO;
+    for (size_t i = 0; i + needleLen <= hayLen; i++) {
+        if (strncasecmp(hay + i, needle, needleLen) == 0) return YES;
+    }
+    return NO;
+}
+
+// Search a byte buffer for `marker` as a substring of a printable,
+// NUL-terminated run.  FNMachO keeps segments, not sections, so scanning the
+// printable runs of the file-backed __TEXT segment approximates a
+// __cstring/__objc_methname scan without new section bookkeeping and avoids
+// matching random code bytes.
+static BOOL FNBufferHasMarker(const uint8_t *bytes, size_t size, const char *marker) {
+    size_t markerLen = strlen(marker);
+    if (!markerLen || markerLen > size) return NO;
+    BOOL inRun = NO;
+    size_t runStart = 0;
+    for (size_t i = 0; i <= size; i++) {
+        uint8_t c = (i < size) ? bytes[i] : 0;
+        BOOL printable = (c >= 0x20 && c < 0x7f);
+        if (printable && !inRun) { inRun = YES; runStart = i; }
+        if (!printable && inRun) {
+            inRun = NO;
+            size_t runLen = i - runStart;
+            if (runLen >= markerLen &&
+                FNCasedContains((const char *)(bytes + runStart), runLen, marker)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+// Does this binary reference `marker` in a dependency path, an imported symbol
+// name (symtab / chained fixups, as collected by FNMachOAnalyze), or one of its
+// __TEXT string sections?
+static BOOL FNMachOHasMarker(FNMachO *m, const char *marker) {
+    for (size_t i = 0; i < m->dylibCount; i++) {
+        if (FNCasedContains(m->dylibs[i].path, strlen(m->dylibs[i].path), marker)) return YES;
+    }
+    for (size_t i = 0; i < m->importCount; i++) {
+        if (FNCasedContains(m->imports[i].name, strlen(m->imports[i].name), marker)) return YES;
+    }
+    for (size_t i = 0; i < m->segmentCount; i++) {
+        FNSegment *s = &m->segments[i];
+        if (strcmp(s->name, "__TEXT") != 0) continue;
+        if (s->fileoff >= m->size) continue;
+        uint64_t avail = m->size - s->fileoff;
+        uint64_t len = s->filesize < avail ? s->filesize : avail;
+        if (len && FNBufferHasMarker(m->data + s->fileoff, (size_t)len, marker)) return YES;
+    }
+    return NO;
+}
+
+static BOOL FNHasAnyMarker(FNMachO *m, const char *const *markers, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (FNMachOHasMarker(m, markers[i])) return YES;
+    }
+    return NO;
+}
+
+// Unity scripting backend: IL2CPP (AOT) is the good scenario, Mono brings a
+// JIT requirement that is fatal on JIT-less devices.
+static const char *const kFNIl2CppMarkers[] = { "GameAssembly", "libil2cpp", "_il2cpp_" };
+static const char *const kFNMonoJitMarkers[] = { "libmonobdwgc", "MonoBleedingEdge", "mono_jit_init" };
+static const char *const kFNUnityMarkers[] = { "UnityPlayer", "UnityFramework", "UnityAppController" };
+// Graphics.
+static const char *const kFNMetalMarkers[] = { "MTLDevice", "CAMetalLayer", "MTKView" };
+static const char *const kFNOpenGLMarkers[] = { "NSOpenGLView", "CGLChoosePixelFormat", "libGL" };
+static const char *const kFNSDL2Markers[] = { "SDL_Init", "SDL_" };
+// Windowing / event loop.
+static const char *const kFNAppKitMarkers[] = { "NSApplication", "NSWindow" };
+static const char *const kFNCVDisplayLinkMarkers[] = { "CVDisplayLink" };
+// Audio.
+static const char *const kFNAudioUnitMarkers[] = { "AudioUnit", "AudioComponent" };
+static const char *const kFNAVFoundationMarkers[] = { "AVFoundation", "AVAudio" };
+static const char *const kFNOpenALMarkers[] = { "OpenAL", "alcOpenDevice" };
+// Input.
+static const char *const kFNGameControllerMarkers[] = { "GCController", "GameController" };
+static const char *const kFNIOHidMarkers[] = { "IOHID" };
+
+#define FN_MARKER_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+// One short line for the report summary: the dossier verdict a user sees
+// without opening the full JSON.
+static NSString *FNDossierVerdictLine(NSDictionary *dossier) {
+    if (![dossier isKindOfClass:NSDictionary.class]) return nil;
+    NSString *backend = dossier[@"unityBackend"] ?: @"unknown";
+    NSDictionary *gfx = [dossier[@"graphics"] isKindOfClass:NSDictionary.class]
+        ? dossier[@"graphics"] : @{};
+    NSString *graphics = [gfx[@"desktopOpenGL"] boolValue] ? @"desktop OpenGL"
+                       : [gfx[@"metal"] boolValue] ? @"Metal"
+                       : [gfx[@"sdl2"] boolValue] ? @"SDL2" : @"unknown";
+    NSDictionary *gates = [dossier[@"gates"] isKindOfClass:NSDictionary.class]
+        ? dossier[@"gates"] : @{};
+    return [NSString stringWithFormat:
+        @"dossier: Unity %@, %@; gates: G0.1 arm64 %@, G0.2 jit %@, G0.3 graphics %@, G0.4 helpers %@",
+        backend, graphics,
+        gates[@"g0_1_arm64"] ?: @"unknown",
+        gates[@"g0_2_jit"] ?: @"unknown",
+        gates[@"g0_3_graphics"] ?: @"unknown",
+        gates[@"g0_4_helpers"] ?: @"unknown"];
+}
+
++ (NSDictionary *)buildDossierForBundleAtPath:(NSString *)bundlePath {
+    bundlePath = FNCanonicalPath(bundlePath);
+    NSFileManager *fm = NSFileManager.defaultManager;
+
+    BOOL sawAnalyzed = NO;
+    BOOL sawArm64 = NO;
+    BOOL sawEncrypted = NO;
+    BOOL backendIl2cpp = NO;
+    BOOL backendMonoJit = NO;
+    BOOL sawUnityAny = NO;
+    BOOL gfxMetal = NO;
+    BOOL gfxOpenGL = NO;
+    BOOL gfxSDL2 = NO;
+    BOOL winAppKit = NO;
+    BOOL winCVDisplayLink = NO;
+    BOOL audioAudioUnit = NO;
+    BOOL audioAVFoundation = NO;
+    BOOL audioOpenAL = NO;
+    BOOL inputGameController = NO;
+    BOOL inputIOHid = NO;
+
+    // The Fenestra shim frameworks must not influence the dossier: their
+    // stubs/overlays mention macOS-only API names (NSOpenGLView,
+    // CGLChoosePixelFormat, ...) even when the app itself never touches them.
+    NSMutableSet<NSString *> *skipPrefixes = [NSMutableSet set];
+    NSString *fwRoot = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:fwRoot error:nil] ?: @[]) {
+        if (![name.pathExtension isEqualToString:@"framework"]) continue;
+        NSDictionary *fwInfo = [NSDictionary dictionaryWithContentsOfFile:
+            [[fwRoot stringByAppendingPathComponent:name]
+                stringByAppendingPathComponent:@"Info.plist"]];
+        if (![fwInfo[@"FenestraShim"] boolValue]) continue;
+        [skipPrefixes addObject:[[fwRoot stringByAppendingPathComponent:name]
+            stringByAppendingPathComponent:@""]];
+    }
+
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    FNCollectFiles(bundlePath, files);
+    for (NSString *file in files) {
+        if (!FNIsMachOFile(file)) continue;
+        BOOL skipped = NO;
+        for (NSString *prefix in skipPrefixes) {
+            if ([file hasPrefix:prefix]) { skipped = YES; break; }
+        }
+        if (skipped) continue;
+        FNMachO m;
+        FNBuffer owned;
+        FNError err = FNMachOAnalyzeFile(file.fileSystemRepresentation, &m, &owned);
+        if (err != FN_OK) { FNBufferFree(&owned); continue; }
+        sawAnalyzed = YES;
+        if (m.isEncrypted) sawEncrypted = YES;
+        if (m.cputype == FN_CPU_TYPE_ARM64) sawArm64 = YES;
+        if (FNHasAnyMarker(&m, kFNIl2CppMarkers, FN_MARKER_COUNT(kFNIl2CppMarkers))) backendIl2cpp = YES;
+        if (FNHasAnyMarker(&m, kFNMonoJitMarkers, FN_MARKER_COUNT(kFNMonoJitMarkers))) backendMonoJit = YES;
+        if (FNHasAnyMarker(&m, kFNUnityMarkers, FN_MARKER_COUNT(kFNUnityMarkers))) sawUnityAny = YES;
+        if (FNHasAnyMarker(&m, kFNMetalMarkers, FN_MARKER_COUNT(kFNMetalMarkers))) gfxMetal = YES;
+        if (FNHasAnyMarker(&m, kFNOpenGLMarkers, FN_MARKER_COUNT(kFNOpenGLMarkers))) gfxOpenGL = YES;
+        if (FNHasAnyMarker(&m, kFNSDL2Markers, FN_MARKER_COUNT(kFNSDL2Markers))) gfxSDL2 = YES;
+        if (FNHasAnyMarker(&m, kFNAppKitMarkers, FN_MARKER_COUNT(kFNAppKitMarkers))) winAppKit = YES;
+        if (FNHasAnyMarker(&m, kFNCVDisplayLinkMarkers, FN_MARKER_COUNT(kFNCVDisplayLinkMarkers))) winCVDisplayLink = YES;
+        if (FNHasAnyMarker(&m, kFNAudioUnitMarkers, FN_MARKER_COUNT(kFNAudioUnitMarkers))) audioAudioUnit = YES;
+        if (FNHasAnyMarker(&m, kFNAVFoundationMarkers, FN_MARKER_COUNT(kFNAVFoundationMarkers))) audioAVFoundation = YES;
+        if (FNHasAnyMarker(&m, kFNOpenALMarkers, FN_MARKER_COUNT(kFNOpenALMarkers))) audioOpenAL = YES;
+        if (FNHasAnyMarker(&m, kFNGameControllerMarkers, FN_MARKER_COUNT(kFNGameControllerMarkers))) inputGameController = YES;
+        if (FNHasAnyMarker(&m, kFNIOHidMarkers, FN_MARKER_COUNT(kFNIOHidMarkers))) inputIOHid = YES;
+        FNMachOFree(&m);
+        FNBufferFree(&owned);
+    }
+
+    // Helper processes on the bundle side (nothing of this can be launched on
+    // iOS): XPC services, extension plugs, helper tools, nested app bundles.
+    NSMutableArray<NSString *> *helperDetails = [NSMutableArray array];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:
+            [bundlePath stringByAppendingPathComponent:@"Contents/XPCServices"]
+            error:nil] ?: @[]) {
+        if ([name.pathExtension isEqualToString:@"xpc"]) {
+            [helperDetails addObject:
+                [@"Contents/XPCServices/" stringByAppendingString:name]];
+        }
+    }
+    for (NSString *name in [fm contentsOfDirectoryAtPath:
+            [bundlePath stringByAppendingPathComponent:@"Contents/PlugIns"]
+            error:nil] ?: @[]) {
+        if ([name.pathExtension isEqualToString:@"appex"]) {
+            [helperDetails addObject:
+                [@"Contents/PlugIns/" stringByAppendingString:name]];
+        }
+    }
+    for (NSString *name in [fm contentsOfDirectoryAtPath:
+            [bundlePath stringByAppendingPathComponent:@"Contents/Helpers"]
+            error:nil] ?: @[]) {
+        [helperDetails addObject:
+            [@"Contents/Helpers/" stringByAppendingString:name]];
+    }
+    for (NSString *file in files) {
+        if (file.length <= bundlePath.length + 1) continue;
+        NSString *rel = [file substringFromIndex:bundlePath.length + 1];
+        NSRange nested = [rel rangeOfString:@".app/Contents/MacOS/"];
+        if (nested.location == NSNotFound) continue;
+        NSString *nestedApp = [rel substringToIndex:nested.location + 4];
+        if (![helperDetails containsObject:nestedApp]) [helperDetails addObject:nestedApp];
+    }
+    BOOL helpersFound = helperDetails.count > 0;
+
+    // Mono wins over IL2CPP when both engines are bundled: the JIT
+    // requirement is the risk that decides the gate.
+    NSString *unityBackend = @"none";
+    if (backendMonoJit) {
+        unityBackend = @"monoJit";
+    } else if (backendIl2cpp) {
+        unityBackend = @"il2cpp";
+    } else if (!sawAnalyzed) {
+        unityBackend = @"unknown";
+    }
+
+    NSString *g0_1 = @"unknown";
+    if (sawAnalyzed) g0_1 = (sawArm64 && !sawEncrypted) ? @"pass" : @"fail";
+    NSString *g0_2 = @"pass";
+    if (backendMonoJit) g0_2 = @"fail";
+    else if (!sawAnalyzed) g0_2 = @"unknown";
+    NSString *g0_3 = @"unknown";
+    if (gfxOpenGL) g0_3 = @"fail";
+    else if (gfxMetal) g0_3 = @"pass";
+    NSString *g0_4 = helpersFound ? @"warning" : @"pass";
+
+    NSMutableArray<NSString *> *blockers = [NSMutableArray array];
+    if (sawAnalyzed && !sawArm64) {
+        [blockers addObject:
+            @"error: no arm64 (Apple Silicon) slice found - Fenestra runs arm64 apps only"];
+    }
+    if (sawEncrypted) {
+        [blockers addObject:
+            @"error: FairPlay-encrypted Mach-O found - Fenestra needs a decrypted app"];
+    }
+    if (backendMonoJit) {
+        [blockers addObject:
+            @"error: Unity Mono JIT backend detected (libmonobdwgc/MonoBleedingEdge/mono_jit_init) "
+             "- JIT is not available on JIT-less devices"];
+    }
+    if (gfxOpenGL) {
+        [blockers addObject:
+            @"error: desktop OpenGL detected (NSOpenGLView/CGLChoosePixelFormat/libGL) "
+             "- desktop GL does not exist on iOS, a render replacement would be needed"];
+    }
+    if (helpersFound) {
+        [blockers addObject:[NSString stringWithFormat:
+            @"warning: helper bundles are present but cannot be launched on iOS: %@",
+            [helperDetails componentsJoinedByString:@", "]]];
+    }
+    if (sawUnityAny && !backendIl2cpp && !backendMonoJit) {
+        [blockers addObject:
+            @"warning: Unity detected but the scripting backend could not be determined"];
+    }
+
+    return @{
+        @"unityBackend": unityBackend,
+        @"graphics": @{
+            @"metal": @(gfxMetal),
+            @"desktopOpenGL": @(gfxOpenGL),
+            @"sdl2": @(gfxSDL2),
+        },
+        @"windowing": @{
+            @"appKit": @(winAppKit),
+            @"cvDisplayLink": @(winCVDisplayLink),
+        },
+        @"audio": @{
+            @"audioUnit": @(audioAudioUnit),
+            @"avFoundation": @(audioAVFoundation),
+            @"openAL": @(audioOpenAL),
+        },
+        @"input": @{
+            @"gameController": @(inputGameController),
+            @"ioHid": @(inputIOHid),
+        },
+        @"helpers": @{
+            @"found": @(helpersFound),
+            @"details": helperDetails,
+        },
+        @"gates": @{
+            @"g0_1_arm64": g0_1,
+            @"g0_2_jit": g0_2,
+            @"g0_3_graphics": g0_3,
+            @"g0_4_helpers": g0_4,
+        },
+        @"blockers": blockers,
+    };
+}
+
 + (BOOL)convertMacAppAtPath:(NSString *)macApp
               intoPayloadAt:(NSString *)payload
                       error:(NSError **)error {
@@ -1382,6 +1683,10 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
         }
     }
 
+    // 8b. Phase-0 dossier: the Unity backend / graphics / gates verdict the
+    //     user sees immediately, computed on-device from the converted bundle.
+    NSDictionary *dossier = [self buildDossierForBundleAtPath:dest];
+
     // 8. iOS-ified Info.plist at the bundle root.  Contents/Info.plist stays original.
     NSMutableDictionary *info = [srcInfo mutableCopy];
     [info removeObjectsForKeys:@[
@@ -1429,6 +1734,10 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
             @"%d binaries converted, preflight passed with no blocking problems",
             patchedCount];
     }
+    NSString *dossierLine = FNDossierVerdictLine(dossier);
+    if (dossierLine.length) {
+        summaryText = [summaryText stringByAppendingFormat:@"\n%@", dossierLine];
+    }
     info[@"FNReportSummary"] = summaryText;
     if (![info writeToFile:[dest stringByAppendingPathComponent:@"Info.plist"] atomically:YES]) {
         if (error) *error = FNMakeError(FN_ERR_INFO_WRITE, @"Could not write the converted Info.plist.");
@@ -1439,7 +1748,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
     iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
     NSString *convertedAt = [iso stringFromDate:NSDate.date];
     NSDictionary *report = @{
-        @"formatVersion": @3,
+        @"formatVersion": @4,
         @"convertedAt": convertedAt,
         @"source": macApp.lastPathComponent,
         @"executable": exeName,
@@ -1462,6 +1771,7 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
         },
         @"symbolGaps": symbolGapEntries,
         @"binaries": binaries,
+        @"dossier": dossier,
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:report
                                                    options:NSJSONWritingPrettyPrinted
@@ -1595,6 +1905,16 @@ static BOOL FNSetHasSymbolFlexible(NSSet<NSString *> *set, NSString *name) {
             (unsigned long)[summary[@"binariesPatched"] ?: @0 unsignedLongValue]];
     }
     summary[@"text"] = text;
+    // Keep the dossier verdict line in the summary text: the dossier itself
+    // stays as computed at conversion time (the bundle content did not move,
+    // only its location).
+    NSDictionary *dossier = mutableReport[@"dossier"];
+    if ([dossier isKindOfClass:NSDictionary.class]) {
+        NSString *dossierLine = FNDossierVerdictLine(dossier);
+        if (dossierLine.length) {
+            summary[@"text"] = [text stringByAppendingFormat:@"\n%@", dossierLine];
+        }
+    }
     mutableReport[@"summary"] = summary;
     NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
     iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
