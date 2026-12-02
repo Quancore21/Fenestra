@@ -83,7 +83,7 @@ OVERLAY_FRAMEWORKS = ["Security", "AVFoundation", "CoreGraphics", "CoreVideo",
 # implementations and values - better than stubs, and correct for the
 # 16-byte fenv_t data symbol the 8-byte overlay slots cannot hold.
 OVERLAY_REEXPORT_LIBS = {
-    "CoreServices": ("usr/lib/system/libsystem_m.tbd",),
+    "CoreServices": ("usr/lib/libm.tbd",),
 }
 
 # Additional candidate trimmed frameworks: not overlaid (yet), but their

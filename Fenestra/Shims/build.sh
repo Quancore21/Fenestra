@@ -74,8 +74,11 @@ done
 # Through the re-export the guest binds them to the REAL system libm,
 # not to stubs (the generator excludes these symbols from the overlay
 # source, so there is no duplicate-symbol clash at this link).
+# usr/lib/libm.tbd is the libm tbd in the iPhoneOS SDK (there is no
+# usr/lib/system/libsystem_m.tbd; libm.tbd's install-name is
+# libsystem_m.dylib).
 build_fw CoreServices "$STUB_SRC/CoreServicesOverlay.m" \
     -Xlinker -reexport_framework -Xlinker CoreServices \
-    -Xlinker -reexport_library -Xlinker "$SDK/usr/lib/system/libsystem_m.tbd"
+    -Xlinker -reexport_library -Xlinker "$SDK/usr/lib/libm.tbd"
 
 echo "built shims in $OUT"

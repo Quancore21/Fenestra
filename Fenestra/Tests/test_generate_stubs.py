@@ -159,9 +159,9 @@ def main():
                         "    symbols:         [ "
                         + ", ".join(syms) + " ]\n"
                         "    objc-classes: []\n")
-        libmdir = os.path.join(ios_sdk, "usr", "lib", "system")
-        os.makedirs(libmdir)
-        with open(os.path.join(libmdir, "libsystem_m.tbd"), "w") as f:
+        libmdir = os.path.join(ios_sdk, "usr", "lib")
+        os.makedirs(libmdir, exist_ok=True)
+        with open(os.path.join(libmdir, "libm.tbd"), "w") as f:
             f.write("--- !tapi-tbd-v3\narchs: [ arm64 ]\nexports:\n"
                     "  - archs: [ arm64 ]\n"
                     "    symbols:         [ __FE_DFL_ENV, _fesetenv ]\n"
