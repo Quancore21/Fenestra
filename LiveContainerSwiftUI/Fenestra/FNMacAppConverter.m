@@ -1352,12 +1352,18 @@ static NSString *FNDossierVerdictLine(NSDictionary *dossier) {
 
     NSString *g0_1 = @"unknown";
     if (sawAnalyzed) g0_1 = (sawArm64 && !sawEncrypted) ? @"pass" : @"fail";
+    // G0.2: JIT availability is a runtime property (StikDebug etc.), static
+    // analysis can only see the requirement.  Mirrors app_audit.py: monoJit
+    // is a warning to prepare for, not a static failure.
     NSString *g0_2 = @"pass";
-    if (backendMonoJit) g0_2 = @"fail";
+    if (backendMonoJit) g0_2 = @"warning";
     else if (!sawAnalyzed) g0_2 = @"unknown";
+    // G0.3: Metal presence wins over desktop-GL markers - Unity ships both
+    // code paths in one binary and picks Metal at runtime (same rule as
+    // app_audit.py _evaluate_gates).
     NSString *g0_3 = @"unknown";
-    if (gfxOpenGL) g0_3 = @"fail";
-    else if (gfxMetal) g0_3 = @"pass";
+    if (gfxMetal) g0_3 = (gfxOpenGL ? @"warning" : @"pass");
+    else if (gfxOpenGL) g0_3 = @"fail";
     NSString *g0_4 = helpersFound ? @"warning" : @"pass";
 
     NSMutableArray<NSString *> *blockers = [NSMutableArray array];
@@ -1371,12 +1377,16 @@ static NSString *FNDossierVerdictLine(NSDictionary *dossier) {
     }
     if (backendMonoJit) {
         [blockers addObject:
-            @"error: Unity Mono JIT backend detected (libmonobdwgc/MonoBleedingEdge/mono_jit_init) "
-             "- JIT is not available on JIT-less devices"];
+            @"warning: Unity Mono JIT backend detected (libmonobdwgc/MonoBleedingEdge/mono_jit_init) "
+             "- launch requires an available JIT (e.g. StikDebug); fails on JIT-less devices"];
     }
-    if (gfxOpenGL) {
+    if (gfxOpenGL && gfxMetal) {
         [blockers addObject:
-            @"error: desktop OpenGL detected (NSOpenGLView/CGLChoosePixelFormat/libGL) "
+            @"warning: desktop OpenGL markers found alongside Metal (NSOpenGLView/CGLChoosePixelFormat/libGL) "
+             "- Unity ships both paths and picks Metal at runtime"];
+    } else if (gfxOpenGL) {
+        [blockers addObject:
+            @"error: desktop OpenGL detected without any Metal markers (NSOpenGLView/CGLChoosePixelFormat/libGL) "
              "- desktop GL does not exist on iOS, a render replacement would be needed"];
     }
     if (helpersFound) {

@@ -67,4 +67,15 @@ for NAME in Security AVFoundation CoreGraphics CoreVideo; do
       -Xlinker -reexport_framework -Xlinker "$NAME"
 done
 
+# CoreServices additionally re-exports the real iOS libm: macOS
+# CoreServices.tbd exports the fenv symbols (_FE_DFL_ENV, _fesetenv,
+# _fegetenv - UnityPlayer's fenv imports carry a CoreServices two-level
+# ordinal, the 2026-12-02 device launch log) while the iOS one does not.
+# Through the re-export the guest binds them to the REAL system libm,
+# not to stubs (the generator excludes these symbols from the overlay
+# source, so there is no duplicate-symbol clash at this link).
+build_fw CoreServices "$STUB_SRC/CoreServicesOverlay.m" \
+    -Xlinker -reexport_framework -Xlinker CoreServices \
+    -Xlinker -reexport_library -Xlinker "$SDK/usr/lib/system/libsystem_m.tbd"
+
 echo "built shims in $OUT"

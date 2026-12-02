@@ -69,7 +69,22 @@ FRAMEWORKS = ["Carbon", "SecurityFoundation", "OpenGL", "Quartz"]
 # register-transparent branch-through-slot, data by copying the original
 # value over the fallback storage.  The fallback (log + return 0) runs only
 # when the original genuinely does not exist.
-OVERLAY_FRAMEWORKS = ["Security", "AVFoundation", "CoreGraphics", "CoreVideo"]
+OVERLAY_FRAMEWORKS = ["Security", "AVFoundation", "CoreGraphics", "CoreVideo",
+                      "CoreServices"]
+
+# Extra libraries an overlay re-exports in addition to its own framework,
+# and the overlay source must NOT re-define their symbols (a strong
+# generated stub plus a re-export of the same name is a duplicate-symbol
+# link error).  CoreServices is the real-world instance: macOS
+# CoreServices.tbd exports the libm fenv symbols (_FE_DFL_ENV,
+# _fesetenv, _fegetenv - UnityPlayer binds its fenv imports to
+# CoreServices, per the 2026-12-02 device log), the iOS one does not.
+# Re-exporting the real iOS libm gives the guest the actual
+# implementations and values - better than stubs, and correct for the
+# 16-byte fenv_t data symbol the 8-byte overlay slots cannot hold.
+OVERLAY_REEXPORT_LIBS = {
+    "CoreServices": ("usr/lib/system/libsystem_m.tbd",),
+}
 
 # Additional candidate trimmed frameworks: not overlaid (yet), but their
 # macOS-only symbol lists go into FenestraOverlayManifest.json so the
@@ -353,6 +368,26 @@ def overlay_diff(macos_sdk, ios_sdk, fw):
     return mac_syms - ios_syms, mac_classes - ios_classes
 
 
+def overlay_missing_symbols(macos_sdk, ios_sdk, fw):
+    """The symbol set an overlay for `fw` must implement.
+
+    The macOS-minus-iOS tbd diff, minus whatever the overlay's extra
+    re-exports (OVERLAY_REEXPORT_LIBS) already provide - defining those
+    again would be a duplicate-symbol link error, and reporting them as
+    missing would be wrong (the guest binds them through the re-export).
+    Returns (missing_symbols, missing_classes) or (None, None) when either
+    SDK lacks the framework's tbd entirely.
+    """
+    missing_syms, missing_classes = overlay_diff(macos_sdk, ios_sdk, fw)
+    if missing_syms is None:
+        return None, None
+    for rel in OVERLAY_REEXPORT_LIBS.get(fw, ()):
+        provided, _ = set(), set()
+        parse_tbd(os.path.join(ios_sdk, rel), provided, set())
+        missing_syms -= provided
+    return missing_syms, missing_classes
+
+
 def emit_overlay_source(fw, symbols, classes):
     """Source for an overlay framework: transparent on top of the real one.
 
@@ -555,7 +590,7 @@ def emit_overlays(macos_sdk, ios_sdk, src_dir, shims_out_dir):
     """
     manifest = {"formatVersion": 1, "frameworks": {}}
     for fw in OVERLAY_FRAMEWORKS:
-        missing_syms, missing_classes = overlay_diff(macos_sdk, ios_sdk, fw)
+        missing_syms, missing_classes = overlay_missing_symbols(macos_sdk, ios_sdk, fw)
         if missing_syms is None:
             print(f"error: no tbd pair for overlay framework {fw}", file=sys.stderr)
             return False

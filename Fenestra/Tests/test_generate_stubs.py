@@ -8,6 +8,7 @@ the generated Carbon shim).  This test feeds synthetic tbd files in both
 v3 (nested under "exports:" with repeated "- archs:" blocks) and v4 (flat)
 layouts and checks that every symbol is collected.
 """
+import json
 import os
 import sys
 import tempfile
@@ -139,6 +140,71 @@ def main():
         # Missing iOS tbd -> (None, None), no overlay possible.
         missing2, _ = gs.overlay_diff(mac_sdk, os.path.join(tmp, "empty"), "Security")
         check(missing2 is None, "diff without an iOS tbd reports None")
+
+        # CoreServices overlay + the libm re-export exclusion (the
+        # 2026-12-02 device log blocker): macOS CoreServices exports the
+        # fenv symbols the iOS one does not, but the overlay re-exports
+        # the real iOS libm, so the fenv symbols must NOT appear in the
+        # overlay source (duplicate-symbol link error) nor in the manifest
+        # (the guest binds them through the re-export).
+        for sdk, syms in ((mac_sdk, ["__FE_DFL_ENV", "_fesetenv",
+                                     "_CoreServicesMacOnly"]),
+                          (ios_sdk, ["_CoreServicesIOSOnly"])):
+            fwdir = os.path.join(sdk, "System", "Library", "Frameworks",
+                                 "CoreServices.framework")
+            os.makedirs(fwdir)
+            with open(os.path.join(fwdir, "CoreServices.tbd"), "w") as f:
+                f.write("--- !tapi-tbd-v3\narchs: [ arm64 ]\nexports:\n"
+                        "  - archs: [ arm64 ]\n"
+                        "    symbols:         [ "
+                        + ", ".join(syms) + " ]\n"
+                        "    objc-classes: []\n")
+        libmdir = os.path.join(ios_sdk, "usr", "lib", "system")
+        os.makedirs(libmdir)
+        with open(os.path.join(libmdir, "libsystem_m.tbd"), "w") as f:
+            f.write("--- !tapi-tbd-v3\narchs: [ arm64 ]\nexports:\n"
+                    "  - archs: [ arm64 ]\n"
+                    "    symbols:         [ __FE_DFL_ENV, _fesetenv ]\n"
+                    "    objc-classes: []\n")
+        cs_syms, _ = gs.overlay_missing_symbols(mac_sdk, ios_sdk, "CoreServices")
+        check(cs_syms == {"_CoreServicesMacOnly"},
+              f"CoreServices overlay: libm re-export symbols excluded "
+              f"(got {sorted(cs_syms)})")
+
+        # Full overlay generation on the synthetic tree: every overlay
+        # framework needs a tbd pair; CoreServices keeps its fenv symbols
+        # out of both the generated source and the manifest.
+        for fw in ("Security", "AVFoundation", "CoreGraphics", "CoreVideo"):
+            for sdk in (mac_sdk, ios_sdk):
+                fwdir = os.path.join(sdk, "System", "Library", "Frameworks",
+                                     fw + ".framework")
+                os.makedirs(fwdir, exist_ok=True)
+                tag = os.path.basename(sdk)[0:4]
+                with open(os.path.join(fwdir, fw + ".tbd"), "w") as f:
+                    f.write("--- !tapi-tbd-v3\narchs: [ arm64 ]\nexports:\n"
+                            "  - archs: [ arm64 ]\n"
+                            "    symbols:         [ _%s%sOnly ]\n"
+                            "    objc-classes: []\n" % (tag, fw))
+        stub_dir = os.path.join(tmp, "stubsrc")
+        shims_dir = os.path.join(tmp, "shims")
+        os.makedirs(stub_dir)
+        os.makedirs(shims_dir)
+        check(gs.emit_overlays(mac_sdk, ios_sdk, stub_dir, shims_dir),
+              "emit_overlays succeeds on the synthetic SDK tree")
+        cs_overlay = os.path.join(stub_dir, "CoreServicesOverlay.m")
+        if os.path.exists(cs_overlay):
+            text = open(cs_overlay).read()
+            check("__FE_DFL_ENV" not in text and "fesetenv" not in text,
+                  "CoreServices overlay source: no fenv stubs (re-export "
+                  "provides the real libm symbols)")
+            check("_CoreServicesMacOnly" in text,
+                  "CoreServices overlay source: macOS-only symbol stubbed")
+        with open(os.path.join(shims_dir, "FenestraOverlayManifest.json")) as f:
+            manifest = json.load(f)["frameworks"]
+        check("CoreServices" in manifest and
+              "__FE_DFL_ENV" not in manifest["CoreServices"]["missingSymbols"] and
+              "_CoreServicesMacOnly" in manifest["CoreServices"]["missingSymbols"],
+              "manifest: CoreServices entry without the libm re-export symbols")
 
         # Overlay emission: transparent forwarding shapes.
         osrc = gs.emit_overlay_source("Security", missing_syms, set())
