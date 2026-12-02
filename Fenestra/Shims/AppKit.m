@@ -39,6 +39,16 @@ typedef NS_OPTIONS(NSUInteger, NSWindowStyleMask) {
 
 @class NSWindow;
 
+// The UIKit application class Fenestra installs for every guest.  It must be
+// OUR class, never the guest's NSPrincipalClass: the guest's principal class
+// subclasses the AppKit-shim NSApplication (an NSObject subclass), and UIKit
+// would crash on the first private SPI selector it sends it.  Guest behavior
+// hooks into the loop through NSApp and FNAppDelegate instead.
+@interface FNUIApplication : UIApplication
+@end
+@implementation FNUIApplication
+@end
+
 #pragma mark - NSResponder
 
 // Guest code sometimes subclasses NSResponder directly (app delegates, custom
@@ -339,7 +349,26 @@ NSApplication *NSApp = nil;
 @implementation NSApplication
 + (NSApplication *)sharedApplication {
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ NSApp = [[NSApplication alloc] init]; });
+    dispatch_once(&once, ^{
+        NSApplication *app = nil;
+        // The guest's NSPrincipalClass (e.g. Unity's PlayerApplication)
+        // subclasses OUR NSApplication - instantiate it, so guest code that
+        // assumes its own app object (methods overridden on the subclass)
+        // gets it.  LiveContainer swaps the guest Info.plist in as the main
+        // bundle's, which is exactly how UIApplicationMain found this class
+        // (the 2026-12-02 device log).  Anything else - LiveContainer's own
+        // plist in host builds, a missing class - falls back to the shim.
+        NSString *principal =
+            [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPrincipalClass"];
+        if ([principal isKindOfClass:NSString.class]) {
+            Class cls = NSClassFromString(principal);
+            if (cls && cls != self && [cls isSubclassOfClass:self]) {
+                app = [[cls alloc] init];
+            }
+        }
+        if (!app) app = [[self alloc] init];
+        NSApp = app;
+    });
     return NSApp;
 }
 - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)policy { return YES; }
@@ -379,7 +408,16 @@ NSApplication *NSApp = nil;
     int argc = FNArgc > 0 ? FNArgc : 1;
     char **argv = FNArgv ? FNArgv : FNArgvFallback;
     @autoreleasepool {
-        UIApplicationMain(argc, argv, nil, NSStringFromClass(FNAppDelegate.class));
+        // The principal class MUST be ours: with nil, UIApplicationMain reads
+        // NSPrincipalClass from the (guest-swapped) main Info.plist and tries
+        // to use e.g. Unity's PlayerApplication - an NSApplication subclass,
+        // not UIApplication - as the UIKit app class, which ends in
+        // "unrecognized selector sent to class" for the first UIKit SPI
+        // method the guest class does not implement (same device log).  The
+        // guest's app object participates through NSApp (sharedApplication
+        // instantiates the guest principal class) and FNAppDelegate.
+        UIApplicationMain(argc, argv, NSStringFromClass(FNUIApplication.class),
+                          NSStringFromClass(FNAppDelegate.class));
     }
     FNRunning = NO;
 }
