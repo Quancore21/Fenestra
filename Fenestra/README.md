@@ -21,6 +21,7 @@ entitlements, app groups, signing, `.ipa`/`.tipa` installation) is not renamed.
 | Overlay frameworks | `generate_stubs.py --overlays` + `build.sh` | For system frameworks iOS ships in a TRIMMED form (Security, AVFoundation, CoreGraphics, CoreVideo): a bundle-local `<Name>.framework` that re-exports the real iOS framework (LC re-export; every symbol the device has keeps working) and adds the macOS-only symbols (the macOS-minus-iOS SDK `.tbd` diff) **transparently** - each stub resolves the original system symbol at load time (`dlopen` by absolute path + handle-scoped `dlsym`, never `RTLD_DEFAULT`/`RTLD_NEXT`, `dladdr` self-resolution guard) and forwards to it: functions via a register-transparent branch-through-slot (any signature), data by copying the original value over the fallback storage. Data storage is exported from ASSEMBLY (a `.globl` label aliased to an `FNSlot_` slot), so no generated C definition can clash with an SDK header declaration, and `dlsym` is called with the C name (dyld prepends the Mach-O underscore itself). Fallbacks are set BEFORE the original framework is opened, so a failed open leaves no NULL constant. The logging fallback runs only when the original genuinely does not exist; a summary line (forwarded/fallback counts) goes to `FNUnimplementedLog.txt`. The converter rewrites `/System/Library/.../<Name>` load commands to `@rpath/<Name>.framework/...`.  `FenestraOverlayManifest.json` feeds the preflight's per-library "missing symbols" report for candidate trimmed frameworks that have no overlay yet |
 | `.zip` import | `LiveContainerSwiftUI/Views/AppList/LCAppListView.swift` | fresh extraction directory, converter hook when there is no `Payload/` |
 | Diagnostics | `LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift` | shows `FNCompatibilityReport.json`, blocking problems and the launch log |
+| App audit (Phase 0) | `Fenestra/tools/app_audit.py` | static "app dossier" (`FNAppDossier.json`): Mach-O/fat parsing, symtab & chained-fixups imports, G0.1-G0.5 gates, ranked blockers |
 | Tests | `Fenestra/Tests/test_macho.c` | synthetic Mach-O files, no Apple SDK required |
 
 ## Hybrid layout
@@ -100,6 +101,66 @@ It requires the macOS SDK, so it has not been run on the Windows development mac
 
 `.github/workflows/fenestra-tests.yml` has three jobs: the Linux `FNMachO` test, an iOS arm64
 build of `AppKit.framework`, and the macOS converter integration test.
+
+## Phase 0 audit: `tools/app_audit.py`
+
+Phase 0 of the plan ("audit and instrumentation") starts with blind-spot removal: before
+writing another shim, know what you are about to run. `Fenestra/tools/app_audit.py` answers
+that statically from the bundle alone, in pure stdlib Python 3 on any OS (no Apple SDK, no
+external dependencies - it runs on the Windows dev machine too):
+
+* finds every Mach-O in the bundle by magic (`MH_MAGIC_64`/32-bit, fat `0xcafebabe`
+  family), never by extension;
+* parses fat/thin slices, load commands (segments, all dylib commands with weak flags,
+  rpaths, build/version-min, `cryptid`, entry point), `LC_SYMTAB` undefined external
+  symbols and - when there is no symtab - dyld chained-fixups imports (formats 1/2/3,
+  byte-compatible with `FNMachO.c:fn_collect_chained_fixups`; zlib-compressed symbol
+  names are reported as "imports unavailable" instead of failing);
+* runs coarse heuristics over the union of imports, dependency names, `__TEXT` strings
+  and bundle names: architecture (arm64/Intel), Unity backend (IL2CPP vs Mono/JIT),
+  graphics (Metal vs desktop OpenGL, SDL2), windowing (AppKit shim path vs UIKit),
+  audio, input, helper processes (nested `.app`/`.xpc`/`.appex`, `Contents/Helpers`,
+  launchd plists, `LSUIElement`), bundle/dylib sizes;
+* evaluates the Phase 0 gates and writes a ranked blocker list (blockers, then warnings,
+  then notes).
+
+Usage:
+
+```sh
+python3 Fenestra/tools/app_audit.py /path/to/Baldi.app           # dossier next to the bundle
+python3 Fenestra/tools/app_audit.py /path/to/app.zip --json      # .zip input, dossier to stdout
+```
+
+Example output:
+
+```
+=== FNAppDossier: Baldi.app ===
+bundle id: com.unity.test   source: directory
+overall: risky
+  G0.1 arm64   : pass    arm64 slice present, cryptid=0 (unencrypted)
+  G0.2 jit     : pass    IL2CPP (AOT) runtime detected (GameAssembly.dylib, _il2cpp_, il2cpp_init)
+  G0.3 graphics: pass    Metal indicators: MTLDevice
+  G0.4 helpers : pass    no helper processes, XPC services or launchd plists
+  G0.5 memory  : unknown peak memory cannot be estimated statically; measure on device
+top findings:
+  [warning] windowing: AppKit windowing path (NSApplication) - goes through the Fenestra AppKit shim; ...
+dossier written: .../FNAppDossier.json
+```
+
+The dossier (`FNAppDossier.json`) contains the full per-file/per-slice parse results, the
+heuristics subtree, the gates and the ranked blockers. Verdicts: `runnable-likely`,
+`risky` (warnings or unknown gates) or `blocked` (any blocker). A corrupt bundle never
+crashes the auditor - broken files land in the dossier `notes`.
+
+The static answer is a hypothesis, not a device measurement: G0.5 (memory) is always
+`unknown`, and the heuristics are deliberately coarse (substring matching can
+false-positive; helper criticality = "the main executable's strings mention the helper
+name"). Device evidence still decides - see TESTING.md.
+
+Tests: `Fenestra/Tests/test_app_audit.py` (pytest, host) builds synthetic Mach-O images
+byte-by-byte with `struct.pack` - arm64 IL2CPP+Metal (all gates pass), Mono/JIT (G0.2
+fails with a blocker), Intel-only, FairPlay `cryptid=1`, fat universal, corrupt bytes,
+chained-fixups imports, helpers on/off the critical path, `.zip` input.
 
 ## Honest status
 
