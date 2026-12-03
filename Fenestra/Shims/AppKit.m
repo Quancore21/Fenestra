@@ -8,6 +8,7 @@
 //
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #include <stdlib.h>
 
 #pragma mark - Constants / notifications
@@ -96,13 +97,13 @@ static BOOL FNIsMacOnlyInfoKey(NSString *key) {
 
 @implementation NSBundle (FenestraSanitizer)
 - (id)fn_objectForInfoDictionaryKey:(NSString *)key {
-    id value = self.fn_objectForInfoDictionaryKey_orig(key);
+    id value = [self fn_objectForInfoDictionaryKey_orig:key];
     if (self == NSBundle.mainBundle && value != nil && FNIsMacOnlyInfoKey(key)) return nil;
     return value;
 }
 - (id)fn_objectForInfoDictionaryKey_orig:(NSString *)key { return nil; }
 - (NSDictionary *)fn_infoDictionary {
-    NSDictionary *dict = self.fn_infoDictionary_orig;
+    NSDictionary *dict = [self fn_infoDictionary_orig];
     if (self != NSBundle.mainBundle || dict.count == 0) return dict;
     NSMutableArray *kill = nil;
     for (NSString *key in dict) {
@@ -452,7 +453,7 @@ NSApplication *NSApp = nil;
         FNShimLaunchLog([NSString stringWithFormat:
             @"fn: NSApp = %@ (bundle %@, NSMainNibFile filtered: %@)",
             NSStringFromClass(app.class), NSBundle.mainBundle.bundleIdentifier,
-            NSBundle.mainBundle.objectForInfoDictionaryKey:@"NSMainNibFile" ? @"NO — STILL VISIBLE" : @"yes"]);
+            [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMainNibFile"] ? @"NO — STILL VISIBLE" : @"yes"]);
     });
     return NSApp;
 }
