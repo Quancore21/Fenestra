@@ -49,6 +49,87 @@ typedef NS_OPTIONS(NSUInteger, NSWindowStyleMask) {
 @implementation FNUIApplication
 @end
 
+#pragma mark - Main-bundle Info.plist sanitizer + launch diagnostics
+
+// Append to <guest bundle>/FNLaunchLog.txt — the same journal LCBootstrap
+// writes preflight errors to, readable in the app settings.  Shim-side
+// diagnostics must survive next to them.
+static void FNShimLaunchLog(NSString *message) {
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+    if (bundlePath.length == 0 || message.length == 0) return;
+    NSString *logPath = [bundlePath stringByAppendingPathComponent:@"FNLaunchLog.txt"];
+    NSString *entry = [NSString stringWithFormat:@"[%@] %@\n\n",
+        [[NSDate date] descriptionWithLocale:nil], message];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (!fh) {
+        [entry writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    [fh seekToEndOfFile];
+    NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
+    if (data) [fh writeData:data];
+    [fh closeFile];
+}
+
+// macOS-only Info.plist keys must never reach UIKit through the MAIN bundle,
+// no matter which file the LiveContainer bundle override loaded them from
+// (the 2026-12-03 device log: with the converter having stripped
+// NSMainNibFile from the bundle-root plist, UIKit's scene connect still
+// fetched 'MainMenu' — the original Contents/Info.plist value — and died on
+// "Could not load NIB in bundle").  Filter them at the last choke point
+// UIKit reads through: -[NSBundle objectForInfoDictionaryKey:] /
+// -[NSBundle infoDictionary] for the main bundle only.  NSPrincipalClass is
+// deliberately NOT filtered: sharedApplication instantiates the guest's
+// principal class from it.
+static BOOL FNIsMacOnlyInfoKey(NSString *key) {
+    static NSSet<NSString *> *macOnly;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        macOnly = [NSSet setWithArray:@[
+            @"NSMainNibFile", @"NSMainStoryboardFile",
+            @"NSMainNibFile~ipad", @"NSMainStoryboardFile~ipad",
+            @"NSAppleScriptEnabled", @"NSAppleEventsUsageDescription",
+        ]];
+    });
+    return [macOnly containsObject:key];
+}
+
+@implementation NSBundle (FenestraSanitizer)
+- (id)fn_objectForInfoDictionaryKey:(NSString *)key {
+    id value = self.fn_objectForInfoDictionaryKey_orig(key);
+    if (self == NSBundle.mainBundle && value != nil && FNIsMacOnlyInfoKey(key)) return nil;
+    return value;
+}
+- (id)fn_objectForInfoDictionaryKey_orig:(NSString *)key { return nil; }
+- (NSDictionary *)fn_infoDictionary {
+    NSDictionary *dict = self.fn_infoDictionary_orig;
+    if (self != NSBundle.mainBundle || dict.count == 0) return dict;
+    NSMutableArray *kill = nil;
+    for (NSString *key in dict) {
+        if (FNIsMacOnlyInfoKey(key)) {
+            if (!kill) kill = [NSMutableArray array];
+            [kill addObject:key];
+        }
+    }
+    if (!kill) return dict;
+    NSMutableDictionary *copy = [dict mutableCopy];
+    [copy removeObjectsForKeys:kill];
+    return copy;
+}
+- (NSDictionary *)fn_infoDictionary_orig { return nil; }
++ (void)load {
+    Class cls = NSBundle.class;
+    #define FN_SWAP(sel) do { \
+        Method m = class_getInstanceMethod(cls, @selector(sel)); \
+        Method f = class_getInstanceMethod(cls, @selector(fn_##sel)); \
+        if (m && f) method_exchangeImplementations(m, f); \
+    } while (0)
+    FN_SWAP(objectForInfoDictionaryKey:);
+    FN_SWAP(infoDictionary);
+    #undef FN_SWAP
+}
+@end
+
 #pragma mark - NSResponder
 
 // Guest code sometimes subclasses NSResponder directly (app delegates, custom
@@ -368,6 +449,10 @@ NSApplication *NSApp = nil;
         }
         if (!app) app = [[self alloc] init];
         NSApp = app;
+        FNShimLaunchLog([NSString stringWithFormat:
+            @"fn: NSApp = %@ (bundle %@, NSMainNibFile filtered: %@)",
+            NSStringFromClass(app.class), NSBundle.mainBundle.bundleIdentifier,
+            NSBundle.mainBundle.objectForInfoDictionaryKey:@"NSMainNibFile" ? @"NO — STILL VISIBLE" : @"yes"]);
     });
     return NSApp;
 }
@@ -497,6 +582,18 @@ NSApplication *NSApp = nil;
 int NSApplicationMain(int argc, const char *_Nonnull argv[_Nonnull]) {
     FNArgc = argc;
     FNArgv = (char **)argv;
+    // Diagnostic for the 2026-12-03 device log ("Could not load NIB ...
+    // 'MainMenu'"): the RAW CFBundle dict bypasses NSBundle methods, so if it
+    // still carries the macOS launch keys the NSBundle-level filter could be
+    // sidestepped by UIKit — the log will say so instead of failing silently.
+    NSDictionary *raw = (__bridge NSDictionary *)CFBundleGetInfoDictionary(CFBundleGetMainBundle());
+    if (raw[@"NSMainNibFile"] || raw[@"NSMainStoryboardFile"]) {
+        FNShimLaunchLog([NSString stringWithFormat:
+            @"fn: RAW main-bundle CFBundle Info.plist carries macOS launch keys "
+            @"(NSMainNibFile=%@, NSMainStoryboardFile=%@); NSBundle-level filter "
+            @"active, but the raw CFBundle dict still has them",
+            raw[@"NSMainNibFile"], raw[@"NSMainStoryboardFile"]]);
+    }
     [NSApplication sharedApplication];
     [NSApp run];
     return 0;

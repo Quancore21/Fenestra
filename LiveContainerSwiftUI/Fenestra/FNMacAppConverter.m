@@ -1701,12 +1701,17 @@ static NSString *FNDossierVerdictLine(NSDictionary *dossier) {
     NSMutableDictionary *info = [srcInfo mutableCopy];
     [info removeObjectsForKeys:@[
         @"LSMinimumSystemVersion", @"LSMinimumSystemVersionByArchitecture",
-        @"LSApplicationCategoryType", @"NSPrincipalClass",
+        @"LSApplicationCategoryType",
         @"NSMainNibFile", @"NSMainStoryboardFile",
         @"CFBundleSupportedPlatforms", @"DTPlatformName", @"DTSDKName", @"DTPlatformVersion",
         @"DTSDKBuild", @"DTCompiler", @"BuildMachineOSBuild", @"LSEnvironment",
         @"CFBundleIconFile",
     ]];
+    // NSPrincipalClass is deliberately KEPT: sharedApplication instantiates
+    // the guest's principal class (e.g. Unity's PlayerApplication) from it
+    // when it subclasses the shim NSApplication.  Keeping it is safe because
+    // [NSApp run] passes the explicit FNUIApplication principal class to
+    // UIApplicationMain, so UIKit never adopts the guest's class itself.
     info[@"CFBundleExecutable"] = exeName;
     if (!info[@"CFBundleVersion"]) info[@"CFBundleVersion"] = @"1";
     if (!info[@"CFBundleShortVersionString"])
