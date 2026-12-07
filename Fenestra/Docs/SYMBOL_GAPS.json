@@ -581,6 +581,7 @@
    "_kill",
    "_log",
    "_open",
+   "_read",
    "_time"
   ],
   "shimStub": [],
@@ -1010,6 +1011,7 @@
    "_NSApp",
    "_NSApplicationMain",
    "_OBJC_CLASS_$_NSApplication",
+   "_OBJC_CLASS_$_NSScreen",
    "_OBJC_CLASS_$_NSView",
    "_OBJC_CLASS_$_NSWindow",
    "_OBJC_METACLASS_$_NSApplication",
@@ -1025,7 +1027,6 @@
    "_OBJC_CLASS_$_NSInputManager",
    "_OBJC_CLASS_$_NSOpenGLContext",
    "_OBJC_CLASS_$_NSPasteboard",
-   "_OBJC_CLASS_$_NSScreen",
    "_OBJC_CLASS_$_NSTrackingArea",
    "_OBJC_CLASS_$_NSViewController",
    "_OBJC_CLASS_$_NSWorkspace",
@@ -1662,6 +1663,7 @@
    "_kill",
    "_log",
    "_open",
+   "_read",
    "_time"
   ],
   "shimStub": [],

@@ -207,6 +207,43 @@ static BOOL FNIsMacOnlyInfoKey(NSString *key) {
 - (NSInteger)layerContentsPlacement { return 0; }
 @end
 
+#pragma mark - NSScreen
+
+// Unity and other cross-platform hosts ask for the main screen's frame before
+// creating the window.  With only the generated stub class, +mainScreen
+// returned nil and every frame read zero - a silent 0x0 window instead of a
+// visible first frame.  Back it with UIScreen in points.
+@interface NSScreen : NSObject
+@property (nonatomic, readonly) CGRect frame;
+@property (nonatomic, readonly) CGRect visibleFrame;
+@property (nonatomic, readonly) CGFloat backingScaleFactor;
+@property (nonatomic, readonly) NSDictionary *deviceDescription;
++ (NSScreen *)mainScreen;
++ (NSArray<NSScreen *> *)screens;
++ (NSScreen *)deepestScreen;
+@end
+
+@implementation NSScreen
++ (NSScreen *)mainScreen {
+    static NSScreen *screen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ screen = [NSScreen new]; });
+    return screen;
+}
++ (NSArray<NSScreen *> *)screens { return @[[self mainScreen]]; }
++ (NSScreen *)deepestScreen { return [self mainScreen]; }
+- (CGRect)frame { return UIScreen.mainScreen.bounds; }
+- (CGRect)visibleFrame { return UIScreen.mainScreen.bounds; }
+- (CGFloat)backingScaleFactor { return UIScreen.mainScreen.scale; }
+- (NSDictionary *)deviceDescription {
+    CGSize size = UIScreen.mainScreen.bounds.size;
+    return @{ @"NSDeviceSize": [NSString stringWithFormat:@"{%g, %g}", size.width, size.height],
+              @"NSDeviceResolution": [NSString stringWithFormat:@"{%g, %g}",
+                                      size.width * UIScreen.mainScreen.scale,
+                                      size.height * UIScreen.mainScreen.scale] };
+}
+@end
+
 #pragma mark - NSWindow
 
 @interface FNHostViewController : UIViewController

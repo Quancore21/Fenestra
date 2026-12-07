@@ -11,8 +11,8 @@ macOS-only symbols here are device blockers).
 
 | library | tier | imports | shim-real | shim-stub | unknown |
 |---|---|---|---|---|---|
-| libSystem | unknown — binds to the real iOS framework | 487 | 10 | 0 | 477 |
-| unknown | unknown — binds to the real iOS framework | 343 | 9 | 0 | 334 |
+| libSystem | unknown — binds to the real iOS framework | 487 | 11 | 0 | 476 |
+| unknown | unknown — binds to the real iOS framework | 343 | 10 | 0 | 333 |
 | libc++ | unknown — binds to the real iOS framework | 90 | 0 | 0 | 90 |
 | CoreFoundation | unknown — binds to the real iOS framework | 83 | 3 | 14 | 66 |
 | IOKit | unknown — binds to the real iOS framework | 50 | 0 | 0 | 50 |
@@ -20,7 +20,7 @@ macOS-only symbols here are device blockers).
 | CoreVideo | overlay (re-export + transparent forwarding) | 33 | 0 | 0 | 33 |
 | CoreGraphics | overlay (re-export + transparent forwarding) | 32 | 1 | 0 | 31 |
 | AVFoundation | overlay (re-export + transparent forwarding) | 27 | 0 | 11 | 16 |
-| AppKit | shim (real code + weak stubs) | 26 | 8 | 13 | 5 |
+| AppKit | shim (real code + weak stubs) | 26 | 9 | 12 | 5 |
 | Foundation | unknown — binds to the real iOS framework | 25 | 2 | 11 | 12 |
 | OpenGL | stub framework (log + return 0) | 19 | 0 | 0 | 19 |
 | CoreMedia | unknown — binds to the real iOS framework | 18 | 0 | 0 | 18 |
@@ -42,9 +42,9 @@ macOS-only symbols here are device blockers).
 ## Batch 1 — window / events / lifecycle (first-frame gate)
 
 
-### window/screen (2)
+### window/screen (1)
 
-`_NSApplicationDidChangeScreenParametersNotification`, `_OBJC_CLASS_$_NSScreen`
+`_NSApplicationDidChangeScreenParametersNotification`
 
 ### events (4)
 
@@ -68,7 +68,7 @@ macOS-only symbols here are device blockers).
 
 ## Libraries binding to real iOS frameworks (no shim, stub or overlay)
 
-### libSystem — 487 imports (10 already implemented in shims)
+### libSystem — 487 imports (11 already implemented in shims)
 
 `_CCRandomGenerateBytes`, `_CC_SHA1`, `_CC_SHA256_Final`, `_CC_SHA256_Init`, `_CC_SHA256_Update`, `_NDR_record`, `_OSAtomicAdd32Barrier`, `_OSAtomicAdd64Barrier`, `_OSAtomicCompareAndSwap32Barrier`, `_OSAtomicCompareAndSwapPtrBarrier`, `_OSMemoryBarrier`, `_OSSpinLockLock`, `_OSSpinLockUnlock`, `__Block_object_assign`, `__Block_object_dispose`, `__DefaultRuneLocale`, `__NSConcreteGlobalBlock`, `__NSConcreteStackBlock`, `__NSGetArgc`, `__NSGetArgv`, `__NSGetEnviron`, `__NSGetExecutablePath`, `__Unwind_Resume`, `___assert_rtn`, `___chkstk_darwin`, `___cxa_atexit`, `___darwin_check_fd_set_overflow`, `___error`, `___exp10f`, `___maskrune`, `___mb_cur_max`, `___memcpy_chk`, `___memmove_chk`, `___memset_chk`, `___sincos_stret`, `___sincosf_stret`, `___sprintf_chk`, `___stack_chk_fail`, `___stack_chk_guard`, `___stderrp`, `… 447 more`
 
