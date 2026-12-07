@@ -1772,7 +1772,7 @@ static NSString *FNDossierVerdictLine(NSDictionary *dossier) {
     // identifiers, resources) stays for the guest's own use.  NSPrincipalClass
     // stays too — sharedApplication instantiates the guest principal class.
     NSString *contentsInfoPath =
-        [contents stringByAppendingPathComponent:@"Info.plist"];
+        [dest stringByAppendingPathComponent:@"Contents/Info.plist"];
     NSMutableDictionary *contentsInfo =
         [NSMutableDictionary dictionaryWithContentsOfFile:contentsInfoPath];
     if (contentsInfo) {
