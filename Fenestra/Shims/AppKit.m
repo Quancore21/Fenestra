@@ -451,8 +451,9 @@ NSApplication *NSApp = nil;
         if (!app) app = [[self alloc] init];
         NSApp = app;
         FNShimLaunchLog([NSString stringWithFormat:
-            @"fn: NSApp = %@ (bundle %@, NSMainNibFile filtered: %@)",
+            @"fn: NSApp = %@ (bundle id %@, path %@, NSMainNibFile filtered: %@)",
             NSStringFromClass(app.class), NSBundle.mainBundle.bundleIdentifier,
+            NSBundle.mainBundle.bundlePath,
             [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMainNibFile"] ? @"NO — STILL VISIBLE" : @"yes"]);
     });
     return NSApp;

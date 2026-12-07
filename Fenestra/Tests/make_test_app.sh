@@ -27,6 +27,8 @@ make_plist() {
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
 <key>LSMinimumSystemVersion</key><string>11.0</string>
+<key>NSMainNibFile</key><string>MainMenu</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 EOF
 }

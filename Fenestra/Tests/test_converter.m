@@ -130,6 +130,15 @@ static void testGoodApp(NSString *source, NSString *payload) {
     check([originalPlatforms isKindOfClass:NSArray.class] &&
           [originalPlatforms containsObject:@"MacOSX"],
           "Contents/Info.plist keeps the original macOS platform");
+    // LiveContainer's raw CFBundle for the main-bundle role resolves
+    // Contents/Info.plist (macOS layout), bypassing NSBundle-level filtering.
+    // The converter must strip the macOS launch keys here, or UIKit's scene
+    // connect tries to load the macOS main NIB ("Could not load NIB ...
+    // 'MainMenu'", 2026-12-04 device log).
+    check(originalInfo[@"NSMainNibFile"] == nil,
+          "Contents/Info.plist drops macOS launch keys (NSMainNibFile)");
+    check([rootInfo[@"NSPrincipalClass"] isEqualToString:@"NSApplication"],
+          "root Info.plist keeps NSPrincipalClass for the guest app object");
 
     NSDictionary *report = [FNMacAppConverter compatibilityReportForBundleAtPath:dest];
     check(report != nil, "compatibility report exists");

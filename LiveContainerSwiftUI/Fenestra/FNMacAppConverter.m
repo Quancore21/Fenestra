@@ -1759,6 +1759,34 @@ static NSString *FNDossierVerdictLine(NSDictionary *dossier) {
         return NO;
     }
 
+    // 8c. Sanitize the preserved macOS Contents/Info.plist.  LiveContainer's
+    // initWithPathForMainBundle: creates a raw CFBundle from the bundle URL,
+    // and CFBundle applies macOS layout rules to a bundle that has
+    // Contents/Info.plist — so the RAW main-bundle dictionary (which UIKit's
+    // scene connect reads, bypassing -[NSBundle objectForInfoDictionaryKey:])
+    // comes from THIS file, not from the iOS-ified root plist.  The
+    // 2026-12-04 device log proved it: the shim's NSBundle-level filter said
+    // "filtered: yes" while the raw CFBundle dict still carried
+    // NSMainNibFile=MainMenu, and UIKit died in "Could not load NIB".  Strip
+    // the macOS-only launch keys here; every other key (UnityBuildNumber,
+    // identifiers, resources) stays for the guest's own use.  NSPrincipalClass
+    // stays too — sharedApplication instantiates the guest principal class.
+    NSString *contentsInfoPath =
+        [contents stringByAppendingPathComponent:@"Info.plist"];
+    NSMutableDictionary *contentsInfo =
+        [NSMutableDictionary dictionaryWithContentsOfFile:contentsInfoPath];
+    if (contentsInfo) {
+        [contentsInfo removeObjectsForKeys:@[
+            @"NSMainNibFile", @"NSMainStoryboardFile",
+            @"NSAppleScriptEnabled", @"NSAppleEventsUsageDescription",
+        ]];
+        if (![contentsInfo writeToFile:contentsInfoPath atomically:YES]) {
+            if (error) *error = FNMakeError(FN_ERR_INFO_WRITE,
+                @"Could not sanitize Contents/Info.plist for launch.");
+            return NO;
+        }
+    }
+
     NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
     iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
     NSString *convertedAt = [iso stringFromDate:NSDate.date];
